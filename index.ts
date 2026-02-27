@@ -52,26 +52,18 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 }
 
 /**
- * Normalize SSE chunk - convert reasoning_content to content, remove extend_fields
+ * Format SSE chunk - just ensure proper format, pass through all fields transparently
  * Returns properly formatted SSE line with double newline
  */
-function normalizeSSEChunk(jsonStr: string): string | null {
+function formatSSEChunk(jsonStr: string): string | null {
   if (!jsonStr || jsonStr === "[DONE]") {
     return "data: [DONE]\n\n";
   }
   
   try {
+    // Parse and re-stringify to ensure valid JSON, but DO NOT modify fields
+    // Just remove extend_fields to reduce noise (it's only metadata)
     const data = JSON.parse(jsonStr);
-    // Convert reasoning_content to content
-    if (data.choices) {
-      for (const choice of data.choices) {
-        if (choice.delta?.reasoning_content) {
-          choice.delta.content = choice.delta.reasoning_content;
-          delete choice.delta.reasoning_content;
-        }
-      }
-    }
-    // Remove extend_fields to reduce noise
     delete data.extend_fields;
     return `data: ${JSON.stringify(data)}\n\n`;
   } catch (e) {
@@ -155,7 +147,6 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
           buffer += decoder.decode(value, { stream: true });
           
           // iFlow uses single \n between data lines, we need \n\n
-          // Split by lines and process each
           const lines = buffer.split("\n");
           buffer = lines.pop() || "";
           
@@ -165,13 +156,14 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
             
             if (trimmed.startsWith("data:")) {
               const jsonStr = trimmed.slice(5).trim();
-              const normalized = normalizeSSEChunk(jsonStr);
-              if (normalized) {
-                res.write(normalized);
+              const formatted = formatSSEChunk(jsonStr);
+              if (formatted) {
+                res.write(formatted);
               }
             }
           }
         } else {
+          // Non-streaming: pass through as-is
           res.write(value);
         }
       }
@@ -181,9 +173,9 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
         const trimmed = buffer.trim();
         if (trimmed.startsWith("data:")) {
           const jsonStr = trimmed.slice(5).trim();
-          const normalized = normalizeSSEChunk(jsonStr);
-          if (normalized) {
-            res.write(normalized);
+          const formatted = formatSSEChunk(jsonStr);
+          if (formatted) {
+            res.write(formatted);
           }
         }
       }

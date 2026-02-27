@@ -1,0 +1,19 @@
+{
+  "name": "openclaw-iflow-portal-auth",
+  "version": "1.0.0",
+  "description": "OpenClaw iFlow Portal OAuth provider plugin with signature proxy",
+  "type": "module",
+  "main": "index.ts",
+  "keywords": [
+    "openclaw",
+    "iflow",
+    "oauth",
+    "ai",
+    "llm"
+  ],
+  "author": "",
+  "license": "MIT",
+  "openclaw": {
+    "extensions": ["./index.ts"]
+  }
+}

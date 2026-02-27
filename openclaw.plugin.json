@@ -1,0 +1,9 @@
+{
+  "id": "iflow-portal-auth",
+  "providers": ["iflow-portal"],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

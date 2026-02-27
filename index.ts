@@ -20,24 +20,16 @@ function modelRef(modelId: string): string {
   return `${PROVIDER_ID}/${modelId}`;
 }
 
-/**
- * Generate iFlow signature: HMAC_SHA256_HEX(apiKey, `${userAgent}:${sessionId}:${timestampMs}`)
- */
 function generateSignature(sessionId: string, timestampMs: number, apiKey: string): string {
   const stringToSign = `${IFLOW_USER_AGENT}:${sessionId}:${timestampMs}`;
   return crypto.createHmac("sha256", apiKey).update(stringToSign, "utf8").digest("hex");
 }
 
-/**
- * Generate session ID from first user message
- */
 function generateSessionIdFromMessages(messages: any[]): string {
   const firstUserMsg = messages.find((m: any) => m.role === "user");
-  
   if (!firstUserMsg) {
     return `session-${crypto.randomUUID()}`;
   }
-  
   let content = "";
   if (typeof firstUserMsg.content === "string") {
     content = firstUserMsg.content;
@@ -45,15 +37,11 @@ function generateSessionIdFromMessages(messages: any[]): string {
     const textPart = firstUserMsg.content.find((p: any) => p.type === "text");
     content = textPart?.text || "";
   }
-  
   const timestamp = firstUserMsg.timestamp || firstUserMsg.created_at || "openclaw-session";
   const hash = crypto.createHash("sha256").update(content + String(timestamp)).digest("hex");
   return `session-${hash.slice(0, 32)}`;
 }
 
-/**
- * Read request body
- */
 async function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -64,38 +52,52 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 }
 
 /**
- * Handle proxy request - returns true if handled, false otherwise
+ * Normalize SSE chunk - convert reasoning_content to content, remove extend_fields
+ * Returns properly formatted SSE line with double newline
  */
+function normalizeSSEChunk(jsonStr: string): string | null {
+  if (!jsonStr || jsonStr === "[DONE]") {
+    return "data: [DONE]\n\n";
+  }
+  
+  try {
+    const data = JSON.parse(jsonStr);
+    // Convert reasoning_content to content
+    if (data.choices) {
+      for (const choice of data.choices) {
+        if (choice.delta?.reasoning_content) {
+          choice.delta.content = choice.delta.reasoning_content;
+          delete choice.delta.reasoning_content;
+        }
+      }
+    }
+    // Remove extend_fields to reduce noise
+    delete data.extend_fields;
+    return `data: ${JSON.stringify(data)}\n\n`;
+  } catch (e) {
+    return null;
+  }
+}
+
 async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> {
   const url = req.url || "";
-  
-  // Log all incoming requests for debugging
   console.error(`[iflow-proxy] Request: ${req.method} ${url}`);
   
-  // Only handle requests to our proxy path
   if (!url.startsWith(PROXY_PATH_PREFIX)) {
     return false;
   }
 
   try {
-    // Read and parse request body
     const body = await readBody(req);
-    console.error(`[iflow-proxy] Body length: ${body.length}`);
-    
     let parsedBody: any = {};
-    
     try {
       parsedBody = JSON.parse(body);
-    } catch {
-      // Not JSON, proceed without parsing
-    }
-    
-    // Extract API key from Authorization header
+    } catch {}
+
     const authHeader = req.headers["authorization"] || "";
     const apiKey = authHeader.replace(/^Bearer\s+/i, "");
     
     if (!apiKey) {
-      console.error(`[iflow-proxy] Error: Missing Authorization header`);
       res.statusCode = 401;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ error: "Missing Authorization header" }));
@@ -107,12 +109,10 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
     const timestampMs = Date.now();
     const signature = generateSignature(sessionId, timestampMs, apiKey);
 
-    // Build target URL - rewrite path by removing our prefix
     const targetPath = url.slice(PROXY_PATH_PREFIX.length) || "/chat/completions";
     const targetUrl = `${IFLOW_API_BASE}${targetPath}`;
     
     console.error(`[iflow-proxy] Target: ${targetUrl}`);
-    console.error(`[iflow-proxy] Session: ${sessionId}`);
     
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -133,26 +133,65 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
     
     res.statusCode = response.status;
     response.headers.forEach((value, key) => {
-      const skipHeaders = ["transfer-encoding", "content-encoding"]; if (!skipHeaders.includes(key.toLowerCase())) {
+      const skipHeaders = ["transfer-encoding", "content-encoding"];
+      if (!skipHeaders.includes(key.toLowerCase())) {
         res.setHeader(key, value);
       }
     });
 
-    // Check if this is a streaming request
     const isStream = parsedBody.stream === true;
 
     if (response.body) {
       const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        res.write(value);
+        
+        if (isStream) {
+          // Process SSE - each chunk should end with \n\n
+          buffer += decoder.decode(value, { stream: true });
+          
+          // iFlow uses single \n between data lines, we need \n\n
+          // Split by lines and process each
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+          
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            
+            if (trimmed.startsWith("data:")) {
+              const jsonStr = trimmed.slice(5).trim();
+              const normalized = normalizeSSEChunk(jsonStr);
+              if (normalized) {
+                res.write(normalized);
+              }
+            }
+          }
+        } else {
+          res.write(value);
+        }
+      }
+      
+      // Handle remaining buffer
+      if (buffer.trim() && isStream) {
+        const trimmed = buffer.trim();
+        if (trimmed.startsWith("data:")) {
+          const jsonStr = trimmed.slice(5).trim();
+          const normalized = normalizeSSEChunk(jsonStr);
+          if (normalized) {
+            res.write(normalized);
+          }
+        }
       }
     }
-    // iFlow doesnt send [DONE] marker, add it for streaming responses
+    
+    // iFlow doesn't send [DONE], add it for streaming
     if (isStream) {
       res.write("data: [DONE]\n\n");
-      console.error(`[iflow-proxy] Added [DONE] marker for stream`);
     }
 
     res.end();
@@ -202,7 +241,6 @@ const IFLOW_MODELS = [
 
 async function createOAuthHandler(ctx: ProviderAuthContext): Promise<ProviderAuthResult> {
   const progress = ctx.prompter.progress("Starting iFlow OAuth...");
-
   try {
     const result = await loginIflowPortalOAuth({
       openUrl: ctx.openUrl,
@@ -213,100 +251,37 @@ async function createOAuthHandler(ctx: ProviderAuthContext): Promise<ProviderAut
           message: "Enter the authorization code from iFlow:",
           placeholder: "Paste the code here",
           validate: (value) => {
-            if (!value || value.trim().length === 0) {
-              return "Authorization code is required";
-            }
+            if (!value || value.trim().length === 0) return "Authorization code is required";
             return undefined;
           },
         });
       },
     });
-
     progress.stop("iFlow OAuth complete");
-
-    if (result.userName) {
-      await ctx.prompter.note(`Logged in as ${result.userName}`, "iFlow OAuth");
-    }
-
+    if (result.userName) await ctx.prompter.note(`Logged in as ${result.userName}`, "iFlow OAuth");
     const profileId = `${PROVIDER_ID}:default`;
-    
-    // The proxy URL is the gateway URL + plugin path
     const gatewayPort = process.env.OPENCLAW_GATEWAY_PORT || "18789";
     const proxyBaseUrl = `http://127.0.0.1:${gatewayPort}${PROXY_PATH_PREFIX}`;
-
     return {
-      profiles: [
-        {
-          profileId,
-          credential: {
-            type: "oauth" as const,
-            provider: PROVIDER_ID,
-            access: result.access,
-            refresh: result.refresh,
-            expires: result.expires,
-            apiKey: result.apiKey,
-          } as OAuthCredential & { apiKey: string },
-        },
-      ],
+      profiles: [{ profileId, credential: { type: "oauth" as const, provider: PROVIDER_ID, access: result.access, refresh: result.refresh, expires: result.expires, apiKey: result.apiKey } as OAuthCredential & { apiKey: string } }],
       configPatch: {
-        models: {
-          providers: {
-            [PROVIDER_ID]: {
-              baseUrl: proxyBaseUrl,
-              apiKey: result.apiKey,
-              api: "openai-completions",
-              models: IFLOW_MODELS,
-            },
-          },
-        },
-        agents: {
-          defaults: {
-            models: Object.fromEntries(
-              IFLOW_MODELS.map((m) => [
-                modelRef(m.id),
-                { alias: m.id.toLowerCase().replace(/[^a-z0-9]/g, "-") },
-              ])
-            ),
-          },
-        },
+        models: { providers: { [PROVIDER_ID]: { baseUrl: proxyBaseUrl, apiKey: result.apiKey, api: "openai-completions", models: IFLOW_MODELS } } },
+        agents: { defaults: { models: Object.fromEntries(IFLOW_MODELS.map((m) => [modelRef(m.id), { alias: m.id.toLowerCase().replace(/[^a-z0-9]/g, "-") }])) } },
       },
       defaultModel: modelRef(DEFAULT_MODEL),
-      notes: [
-        "iFlow OAuth tokens auto-refresh. Re-run login if refresh fails.",
-        `Proxy URL: ${proxyBaseUrl}`,
-        "Session ID is derived from first message in conversation.",
-        `Your API key: ${result.apiKey.substring(0, 10)}...`,
-      ],
+      notes: ["iFlow OAuth tokens auto-refresh.", `Proxy URL: ${proxyBaseUrl}`, "Session ID from first message.", `API key: ${result.apiKey.substring(0, 10)}...`],
     };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
     progress.stop(`iFlow OAuth failed: ${errorMsg}`);
-    await ctx.prompter.note(
-      "If OAuth fails, verify your iFlow account and try again.",
-      "iFlow OAuth"
-    );
     throw err;
   }
 }
 
 async function refreshOAuth(cred: OAuthCredential): Promise<OAuthCredential> {
   const iflowCred = cred as OAuthCredential & { apiKey?: string };
-  
-  const result = await refreshIflowCredentials({
-    access: cred.access,
-    refresh: cred.refresh,
-    expires: cred.expires,
-    apiKey: iflowCred.apiKey || "",
-  });
-
-  return {
-    type: "oauth",
-    provider: PROVIDER_ID,
-    access: result.access,
-    refresh: result.refresh,
-    expires: result.expires,
-    apiKey: result.apiKey,
-  } as OAuthCredential & { apiKey: string };
+  const result = await refreshIflowCredentials({ access: cred.access, refresh: cred.refresh, expires: cred.expires, apiKey: iflowCred.apiKey || "" });
+  return { type: "oauth", provider: PROVIDER_ID, access: result.access, refresh: result.refresh, expires: result.expires, apiKey: result.apiKey } as OAuthCredential & { apiKey: string };
 }
 
 function formatApiKey(cred: OAuthCredential): string {
@@ -320,27 +295,8 @@ const iflowPortalPlugin = {
   description: "OAuth flow for iFlow models (iflow.cn) with signature proxy",
   configSchema: emptyPluginConfigSchema(),
   register(api: OpenClawPluginApi) {
-    // Register HTTP handler for proxy
     api.registerHttpHandler(handleProxyRequest);
-
-    // Register provider
-    api.registerProvider({
-      id: PROVIDER_ID,
-      label: PROVIDER_LABEL,
-      docsPath: "/providers/iflow",
-      aliases: ["iflow"],
-      auth: [
-        {
-          id: "oauth",
-          label: "iFlow OAuth",
-          hint: "Login with phone number via iflow.cn",
-          kind: "device_code",
-          run: createOAuthHandler,
-        },
-      ],
-      formatApiKey,
-      refreshOAuth,
-    });
+    api.registerProvider({ id: PROVIDER_ID, label: PROVIDER_LABEL, docsPath: "/providers/iflow", aliases: ["iflow"], auth: [{ id: "oauth", label: "iFlow OAuth", hint: "Login with phone number via iflow.cn", kind: "device_code", run: createOAuthHandler }], formatApiKey, refreshOAuth });
   },
 };
 

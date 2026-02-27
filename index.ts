@@ -69,6 +69,9 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
 async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> {
   const url = req.url || "";
   
+  // Log all incoming requests for debugging
+  console.error(`[iflow-proxy] Request: ${req.method} ${url}`);
+  
   // Only handle requests to our proxy path
   if (!url.startsWith(PROXY_PATH_PREFIX)) {
     return false;
@@ -77,6 +80,8 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
   try {
     // Read and parse request body
     const body = await readBody(req);
+    console.error(`[iflow-proxy] Body length: ${body.length}`);
+    
     let parsedBody: any = {};
     
     try {
@@ -90,6 +95,7 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
     const apiKey = authHeader.replace(/^Bearer\s+/i, "");
     
     if (!apiKey) {
+      console.error(`[iflow-proxy] Error: Missing Authorization header`);
       res.statusCode = 401;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ error: "Missing Authorization header" }));
@@ -104,6 +110,9 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
     // Build target URL - rewrite path by removing our prefix
     const targetPath = url.slice(PROXY_PATH_PREFIX.length) || "/chat/completions";
     const targetUrl = `${IFLOW_API_BASE}${targetPath}`;
+    
+    console.error(`[iflow-proxy] Target: ${targetUrl}`);
+    console.error(`[iflow-proxy] Session: ${sessionId}`);
     
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -120,12 +129,17 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
       body: body || undefined,
     });
 
+    console.error(`[iflow-proxy] Response status: ${response.status}`);
+    
     res.statusCode = response.status;
     response.headers.forEach((value, key) => {
-      if (key.toLowerCase() !== "transfer-encoding") {
+      const skipHeaders = ["transfer-encoding", "content-encoding"]; if (!skipHeaders.includes(key.toLowerCase())) {
         res.setHeader(key, value);
       }
     });
+
+    // Check if this is a streaming request
+    const isStream = parsedBody.stream === true;
 
     if (response.body) {
       const reader = response.body.getReader();
@@ -135,7 +149,14 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
         res.write(value);
       }
     }
+    // iFlow doesnt send [DONE] marker, add it for streaming responses
+    if (isStream) {
+      res.write("data: [DONE]\n\n");
+      console.error(`[iflow-proxy] Added [DONE] marker for stream`);
+    }
+
     res.end();
+    console.error(`[iflow-proxy] Response sent`);
     return true;
   } catch (error) {
     console.error("[iflow-proxy] Error:", error);

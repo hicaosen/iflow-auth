@@ -12,7 +12,9 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "check": "npm run typecheck && npm run lint && npm run format:check"
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm run test"
   },
   "dependencies": {
     "openai": "^4.85.0"
@@ -24,7 +26,8 @@
     "eslint-config-prettier": "^10.0.0",
     "prettier": "^3.5.0",
     "typescript": "~5.7.0",
-    "typescript-eslint": "^8.24.0"
+    "typescript-eslint": "^8.24.0",
+    "vitest": "^3.2.4"
   },
   "peerDependencies": {
     "openclaw": ">=2026.2.0"

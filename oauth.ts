@@ -1,5 +1,3 @@
-import { randomBytes } from "node:crypto";
-
 // iFlow OAuth configuration
 const IFLOW_OAUTH_CLIENT_ID = "10009311001";
 const IFLOW_OAUTH_CLIENT_SECRET = "4Z3YjXycVsQvyGF1etiNlIBB4RsqSDtW";
@@ -10,35 +8,17 @@ const IFLOW_AUTHORIZE_URL = "https://iflow.cn/oauth";
 const IFLOW_TOKEN_URL = "https://iflow.cn/oauth/token";
 const IFLOW_USER_INFO_URL = "https://iflow.cn/api/oauth/getUserInfo";
 
-function getBasicAuthHeader(): string {
+export function getBasicAuthHeader(): string {
   const credentials = Buffer.from(`${IFLOW_OAUTH_CLIENT_ID}:${IFLOW_OAUTH_CLIENT_SECRET}`).toString(
     "base64",
   );
   return `Basic ${credentials}`;
 }
 
-function generateState(): string {
-  return randomBytes(32).toString("hex");
-}
-
-function toFormUrlEncoded(data: Record<string, string>): string {
+export function toFormUrlEncoded(data: Record<string, string>): string {
   return Object.entries(data)
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
     .join("&");
-}
-
-export interface IflowOAuthToken {
-  access: string;
-  refresh: string;
-  expires: number;
-  apiKey: string;
-  userId?: string;
-  userName?: string;
-}
-
-export interface IflowOAuthAuthorization {
-  state: string;
-  authorizationUrl: string;
 }
 
 export function buildAuthorizationUrl(state: string): string {
@@ -50,12 +30,6 @@ export function buildAuthorizationUrl(state: string): string {
     client_id: IFLOW_OAUTH_CLIENT_ID,
   });
   return `${IFLOW_AUTHORIZE_URL}?${params.toString()}`;
-}
-
-export async function requestOAuthCode(): Promise<IflowOAuthAuthorization> {
-  const state = generateState();
-  const authorizationUrl = buildAuthorizationUrl(state);
-  return { state, authorizationUrl };
 }
 
 export async function exchangeCodeForTokens(
@@ -181,75 +155,5 @@ export async function refreshIflowToken(
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
     expiresIn: data.expires_in,
-  };
-}
-
-export async function loginIflowOAuth(params: {
-  openUrl: (url: string) => Promise<void>;
-  note: (message: string, title?: string) => Promise<void>;
-  progress: { update: (message: string) => void; stop: (message?: string) => void };
-  promptCode: () => Promise<string>;
-}): Promise<IflowOAuthToken> {
-  const oauth = await requestOAuthCode();
-
-  const noteLines = [
-    `Open ${oauth.authorizationUrl} to approve access.`,
-    "Please login with your phone number.",
-    "After authorization, you will receive a code.",
-  ];
-  await params.note(noteLines.join("\n"), "iFlow OAuth");
-
-  try {
-    await params.openUrl(oauth.authorizationUrl);
-  } catch {
-    // Fall back to manual copy/paste if browser open fails.
-  }
-
-  params.progress.update("Waiting for authorization code...");
-
-  // Wait for user to paste authorization code
-  const code = await params.promptCode();
-
-  params.progress.update("Exchanging code for tokens...");
-
-  // Exchange code for tokens
-  const tokens = await exchangeCodeForTokens(code);
-
-  params.progress.update("Getting user info and API key...");
-
-  // Get user info and apiKey
-  const userInfo = await getUserInfo(tokens.accessToken);
-
-  params.progress.stop("iFlow OAuth complete");
-
-  // Calculate expiry time (current time + expires_in seconds - 5 min buffer)
-  const expiresAt = Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000;
-
-  return {
-    access: tokens.accessToken,
-    refresh: tokens.refreshToken,
-    expires: expiresAt,
-    apiKey: userInfo.apiKey,
-    userId: userInfo.userId,
-    userName: userInfo.userName,
-  };
-}
-
-export async function refreshIflowCredentials(
-  credentials: { access: string; refresh: string; expires: number },
-  signal?: AbortSignal,
-): Promise<IflowOAuthToken> {
-  const tokens = await refreshIflowToken(credentials.refresh, signal);
-
-  // Get new apiKey with new access token
-  const userInfo = await getUserInfo(tokens.accessToken, signal);
-
-  const expiresAt = Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000;
-
-  return {
-    access: tokens.accessToken,
-    refresh: tokens.refreshToken,
-    expires: expiresAt,
-    apiKey: userInfo.apiKey,
   };
 }

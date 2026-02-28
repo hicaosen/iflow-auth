@@ -251,27 +251,34 @@ function createHttpHandler(logger: PluginLogger) {
     const client = buildOpenAIConfig({ apiKey, sessionId, timestampMs });
     const isStream = parsed.data["stream"] === true;
 
+    // 构建请求参数，透传额外参数
+    const extraParams = Object.fromEntries(
+      Object.entries(parsed.data).filter(
+        ([k]) => !["model", "messages", "stream", "temperature", "max_tokens", "top_p"].includes(k),
+      ),
+    );
+
+    const requestParams: OpenAI.Chat.Completions.ChatCompletionCreateParams = {
+      model: parsed.data["model"] as string,
+      messages: parsed.data["messages"] as OpenAI.Chat.Completions.ChatCompletionMessageParam[],
+      stream: isStream,
+      ...(parsed.data["temperature"] !== undefined
+        ? { temperature: parsed.data["temperature"] as number }
+        : {}),
+      ...(parsed.data["max_tokens"] !== undefined
+        ? { max_tokens: parsed.data["max_tokens"] as number }
+        : {}),
+      ...(parsed.data["top_p"] !== undefined
+        ? { top_p: parsed.data["top_p"] as number }
+        : {}),
+      ...extraParams,
+    } as OpenAI.Chat.Completions.ChatCompletionCreateParams;
+
+    const extraKeys = Object.keys(extraParams);
+    logger.debug?.(`iflow-auth: request model=${requestParams.model} stream=${isStream} messages=${requestParams.messages.length}${extraKeys.length ? ` extra=${extraKeys.join(",")}` : ""}`);
+
     try {
-      const stream = await client.chat.completions.create({
-        model: parsed.data["model"] as string,
-        messages: parsed.data["messages"] as OpenAI.Chat.Completions.ChatCompletionMessageParam[],
-        stream: isStream,
-        ...(parsed.data["temperature"] !== undefined
-          ? { temperature: parsed.data["temperature"] as number }
-          : {}),
-        ...(parsed.data["max_tokens"] !== undefined
-          ? { max_tokens: parsed.data["max_tokens"] as number }
-          : {}),
-        ...(parsed.data["top_p"] !== undefined
-          ? { top_p: parsed.data["top_p"] as number }
-          : {}),
-        ...Object.fromEntries(
-          Object.entries(parsed.data).filter(
-            ([k]) =>
-              !["model", "messages", "stream", "temperature", "max_tokens", "top_p"].includes(k),
-          ),
-        ),
-      } as OpenAI.Chat.Completions.ChatCompletionCreateParams);
+      const stream = await client.chat.completions.create(requestParams);
 
       if (isStream) {
         logger.debug?.(`iflow-auth: streaming response for ${sessionId}`);
@@ -279,14 +286,24 @@ function createHttpHandler(logger: PluginLogger) {
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Connection", "keep-alive");
 
-        for await (const chunk of stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>) {
-          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        let chunkCount = 0;
+        try {
+          for await (const chunk of stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>) {
+            chunkCount++;
+            const data = JSON.stringify(chunk);
+            logger.debug?.(`iflow-auth: chunk ${chunkCount}: ${data.slice(0, 200)}...`);
+            res.write(`data: ${data}\n\n`);
+          }
+          logger.debug?.(`iflow-auth: stream done, ${chunkCount} chunks`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        } catch (streamErr) {
+          logger.error?.(`iflow-auth: stream error after ${chunkCount} chunks: ${String(streamErr)}`);
+          throw streamErr;
         }
-        res.write("data: [DONE]\n\n");
-        res.end();
       } else {
-        logger.debug?.(`iflow-auth: completed ${sessionId}`);
         const completion = stream as OpenAI.Chat.Completions.ChatCompletion;
+        logger.debug?.(`iflow-auth: completed ${sessionId}, id=${completion.id}`);
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify(completion));
       }

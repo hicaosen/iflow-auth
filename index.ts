@@ -34,15 +34,9 @@ async function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-interface IFlowErrorResponse {
-  status?: string;
-  msg?: string;
-  body?: unknown;
-}
-
 function isIFlowError(body: string): { isError: boolean; status?: number; message?: string } {
   try {
-    const data = JSON.parse(body) as IFlowErrorResponse;
+    const data = JSON.parse(body) as { status?: string; msg?: string; body?: unknown };
     if (data.status && data.msg && data.body === null) {
       return {
         isError: true,
@@ -56,22 +50,6 @@ function isIFlowError(body: string): { isError: boolean; status?: number; messag
   return { isError: false };
 }
 
-function formatSSEChunk(jsonStr: string): string | null {
-  if (!jsonStr || jsonStr === "[DONE]") {
-    return "data: [DONE]\n\n";
-  }
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-    const data = JSON.parse(jsonStr);
-    if (typeof data === "object" && data !== null) {
-      delete (data as Record<string, unknown>)["extend_fields"];
-    }
-    return `data: ${JSON.stringify(data)}\n\n`;
-  } catch {
-    return null;
-  }
-}
-
 interface ProxyServer {
   server: Server;
   port: number;
@@ -79,6 +57,7 @@ interface ProxyServer {
 
 let proxyServer: ProxyServer | null = null;
 
+// 透明代理：只添加签名头，不修改请求/响应体
 async function handleProxyRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -87,14 +66,7 @@ async function handleProxyRequest(
   const url = req.url ?? "";
   const body = await readBody(req);
 
-  let parsedBody: Record<string, unknown> = {};
-  try {
-    parsedBody = JSON.parse(body) as Record<string, unknown>;
-  } catch {
-    // Empty or invalid body
-  }
-
-  // Extract API key from Authorization header or use the one from OAuth
+  // 从 Authorization header 提取 API key，或使用 OAuth 的 apiKey
   const authHeader = req.headers["authorization"] ?? "";
   const requestApiKey = authHeader.replace(/^Bearer\s+/i, "") || apiKey;
 
@@ -104,11 +76,13 @@ async function handleProxyRequest(
     return;
   }
 
+  // 生成 iFlow 签名
   const sessionId = generateSessionId();
   const timestampMs = Date.now();
   const targetPath = url.startsWith(PROXY_PATH_PREFIX) ? url.slice(PROXY_PATH_PREFIX.length) : url;
   const targetUrl = `${IFLOW_API_BASE}${targetPath || "/chat/completions"}`;
 
+  // iFlow 需要的签名头
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "User-Agent": "iFlow-Cli",
@@ -119,6 +93,7 @@ async function handleProxyRequest(
   };
 
   try {
+    // 转发请求到 iFlow API
     const response = await fetch(targetUrl, {
       method: req.method ?? "POST",
       headers,
@@ -127,7 +102,7 @@ async function handleProxyRequest(
 
     const responseText = await response.text();
 
-    // Check for iFlow-specific errors
+    // 检查 iFlow 特有错误格式
     const err = isIFlowError(responseText);
     if (err.isError) {
       res.statusCode = err.status === 434 ? 401 : (err.status ?? 500);
@@ -135,32 +110,16 @@ async function handleProxyRequest(
       return;
     }
 
-    // Forward response
+    // 透明转发响应
     res.statusCode = response.status;
     response.headers.forEach((v, k) => {
-      if (!["transfer-encoding", "content-encoding"].includes(k.toLowerCase())) {
+      // 跳过 hop-by-hop 头
+      if (!["transfer-encoding", "content-encoding", "connection"].includes(k.toLowerCase())) {
         res.setHeader(k, v);
       }
     });
 
-    const isStream = parsedBody["stream"] === true;
-
-    if (isStream) {
-      // Process SSE stream
-      for (const line of responseText.split("\n")) {
-        const t = line.trim();
-        if (!t || !t.startsWith("data:")) continue;
-        const js = t.slice(5).trim();
-        const f = formatSSEChunk(js);
-        if (f) {
-          res.write(f);
-        }
-      }
-      res.write("data: [DONE]\n\n");
-    } else {
-      res.write(responseText);
-    }
-    res.end();
+    res.end(responseText);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     res.statusCode = 500;
@@ -197,22 +156,23 @@ function buildModel(params: {
     id: params.id,
     name: params.name,
     reasoning: params.reasoning ?? false,
-    input: ["text" as const, "image" as const],
+    input: ["text" as const], // iFlow API 只支持文本输入
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: params.contextWindow ?? 128000,
     maxTokens: params.maxTokens ?? 8192,
-    // iFlow API 兼容性配置
+    // iFlow API 兼容性配置 (使用 zai 格式的 thinking)
     compat: {
       supportsReasoningEffort: true,
-      thinkingFormat: "openai" as const,
+      thinkingFormat: "zai" as const, // iFlow 使用 thinking: { type: "enabled" | "disabled" }
     },
   };
 }
 
+// 模型定义对齐 pi-ai: packages/ai/src/models.generated.ts
 const MODELS = [
   buildModel({
     id: "deepseek-v3.2",
-    name: "DeepSeek V3.2",
+    name: "DeepSeek-V3.2",
     reasoning: true,
     contextWindow: 128000,
     maxTokens: 64000,
@@ -233,14 +193,21 @@ const MODELS = [
   }),
   buildModel({
     id: "iFlow-ROME-30BA3B",
-    name: "iFlow ROME 30B",
+    name: "iFlow-ROME-30BA3B",
+    reasoning: false,
     contextWindow: 256000,
     maxTokens: 64000,
   }),
-  buildModel({ id: "kimi-k2-0905", name: "Kimi K2 0905", contextWindow: 256000, maxTokens: 32000 }),
+  buildModel({
+    id: "kimi-k2-0905",
+    name: "Kimi-K2-0905",
+    reasoning: true, // pi-ai 中是 true
+    contextWindow: 256000,
+    maxTokens: 32000,
+  }),
   buildModel({
     id: "kimi-k2-thinking",
-    name: "Kimi K2 Thinking",
+    name: "Kimi-K2-Thinking",
     reasoning: true,
     contextWindow: 256000,
     maxTokens: 32000,
@@ -252,10 +219,17 @@ const MODELS = [
     contextWindow: 262144,
     maxTokens: 32768,
   }),
-  buildModel({ id: "minimax-m2.5", name: "MiniMax M2.5", contextWindow: 128000, maxTokens: 64000 }),
+  buildModel({
+    id: "minimax-m2.5",
+    name: "MiniMax-M2.5",
+    reasoning: false,
+    contextWindow: 128000,
+    maxTokens: 64000,
+  }),
   buildModel({
     id: "qwen3-coder-plus",
-    name: "Qwen3 Coder Plus",
+    name: "Qwen3-Coder-Plus",
+    reasoning: false,
     contextWindow: 256000,
     maxTokens: 64000,
   }),

@@ -33,11 +33,7 @@ export const HTTP_PATH_PREFIX = "/iflow/v1";
  * 生成 iFlow API 签名
  * HMAC-SHA256(apiKey, "iFlow-Cli:{sessionId}:{timestampMs}")
  */
-export function generateSignature(
-  sessionId: string,
-  timestampMs: number,
-  apiKey: string,
-): string {
+export function generateSignature(sessionId: string, timestampMs: number, apiKey: string): string {
   return createHmac("sha256", apiKey)
     .update(`${IFLOW_USER_AGENT}:${sessionId}:${timestampMs}`)
     .digest("hex");
@@ -99,7 +95,9 @@ export function generateSessionIdFromMessages(
 /**
  * 从请求头提取 API key
  */
-export function extractApiKey(headers: Record<string, string | string[] | undefined>): string | null {
+export function extractApiKey(
+  headers: Record<string, string | string[] | undefined>,
+): string | null {
   const authHeader = headers["authorization"];
   if (!authHeader) return null;
   const header = Array.isArray(authHeader) ? authHeader[0] : authHeader;
@@ -111,9 +109,9 @@ export function extractApiKey(headers: Record<string, string | string[] | undefi
 /**
  * 解析请求体为 JSON
  */
-export function parseRequestBody(body: string):
-  | { success: true; data: Record<string, unknown> }
-  | { success: false; error: string } {
+export function parseRequestBody(
+  body: string,
+): { success: true; data: Record<string, unknown> } | { success: false; error: string } {
   try {
     const data = JSON.parse(body) as Record<string, unknown>;
     return { success: true, data };
@@ -122,33 +120,30 @@ export function parseRequestBody(body: string):
   }
 }
 
+// ============================================================================
+// Thinking 参数处理
+// ============================================================================
+
+/**
+ * Thinking 参数类型
+ * 支持三种输入格式：
+ * 1. boolean: true/false
+ * 2. string: "off"/"low"/"medium"/"high"
+ * 3. object: { type: "enabled"|"disabled", clear_thinking?: boolean }
+ */
+export type ThinkingParam = boolean | string | { type?: string; clear_thinking?: boolean };
+
 /**
  * 标准化模型 ID
  */
-function normalizeModelId(modelId: string): string {
+export function normalizeModelId(modelId: string): string {
   return modelId.trim().toLowerCase();
-}
-
-/**
- * 判断是否为 DeepSeek V3.2 模型
- */
-function isDeepSeekV32Model(modelId: string): boolean {
-  const normalized = normalizeModelId(modelId);
-  return normalized === "deepseek-v3.2" || normalized === "deepseek-v3.2-chat";
-}
-
-/**
- * 判断是否为 Kimi K2.5 模型
- */
-function isKimiK25Model(modelId: string): boolean {
-  const normalized = normalizeModelId(modelId);
-  return normalized === "kimi-k2.5" || normalized.startsWith("kimi-k2.5-");
 }
 
 /**
  * 判断 thinking 是否启用
  */
-function isThinkingEnabled(thinkingParam: unknown): boolean {
+export function isThinkingEnabled(thinkingParam: unknown): boolean {
   if (thinkingParam === undefined) return false;
   if (typeof thinkingParam === "boolean") return thinkingParam;
   if (typeof thinkingParam === "string") return thinkingParam !== "off";
@@ -160,55 +155,61 @@ function isThinkingEnabled(thinkingParam: unknown): boolean {
 }
 
 /**
- * 构建 thinking 参数
- * 支持三种格式：
- * 1. boolean: true/false
- * 2. string: "off"/"low"/"medium"/"high"
- * 3. object: { type: "enabled"|"disabled", clear_thinking?: boolean }
+ * 检查 thinking 参数是否已经是正确的对象格式
+ * 透明传递：如果格式正确，不需要转换
  */
-function buildThinkingParam(
-  thinkingParam: unknown,
-  modelId: string,
-): { type: "enabled" | "disabled"; clear_thinking?: boolean } | undefined {
-  const normalizedModelId = normalizeModelId(modelId);
-  const isGlmModel = normalizedModelId === "glm-4.7" || normalizedModelId === "glm-5";
+export function isCorrectThinkingFormat(input: unknown): boolean {
+  if (typeof input !== "object" || input === null) return false;
+  const obj = input as Record<string, unknown>;
+  return obj["type"] === "enabled" || obj["type"] === "disabled";
+}
 
-  // 已经是正确格式
-  if (typeof thinkingParam === "object" && thinkingParam !== null) {
-    const obj = thinkingParam as { type?: string; clear_thinking?: unknown };
+/**
+ * 将各种 thinking 参数格式标准化为对象格式
+ * 仅在格式不匹配时调用此函数
+ */
+export function normalizeThinkingParam(
+  input: ThinkingParam,
+  isGlmModel: boolean,
+): { type: "enabled" | "disabled"; clear_thinking?: boolean } | undefined {
+  // 已经是正确格式（理论上不会走到这里，因为调用方会先检查）
+  if (typeof input === "object" && input !== null) {
+    const obj = input as { type?: string; clear_thinking?: boolean };
     if (obj.type === "enabled" || obj.type === "disabled") {
       const result: { type: "enabled" | "disabled"; clear_thinking?: boolean } = {
         type: obj.type,
       };
-      // GLM 模型默认启用保留式思考（clear_thinking: false）
       if (isGlmModel && obj.type === "enabled") {
-        result.clear_thinking = obj.clear_thinking === true ? true : false;
+        result.clear_thinking = obj.clear_thinking === true;
       }
       return result;
     }
+    // 对象格式不对，无法转换
+    return undefined;
   }
 
-  // boolean 格式转换
-  if (typeof thinkingParam === "boolean") {
+  // boolean 转换
+  if (typeof input === "boolean") {
     const result: { type: "enabled" | "disabled"; clear_thinking?: boolean } = {
-      type: thinkingParam ? "enabled" : "disabled",
+      type: input ? "enabled" : "disabled",
     };
-    if (isGlmModel && thinkingParam) {
-      result.clear_thinking = false; // 默认启用保留式思考
+    if (isGlmModel && input) {
+      result.clear_thinking = false;
     }
     return result;
   }
 
-  // string 格式转换
-  if (typeof thinkingParam === "string") {
-    if (thinkingParam === "off") {
+  // string 转换
+  if (typeof input === "string") {
+    if (input === "off") {
       return { type: "disabled" };
     }
+    // "low" / "medium" / "high" / "on" 等都视为启用
     const result: { type: "enabled" | "disabled"; clear_thinking?: boolean } = {
       type: "enabled",
     };
     if (isGlmModel) {
-      result.clear_thinking = false; // 默认启用保留式思考
+      result.clear_thinking = false;
     }
     return result;
   }
@@ -216,22 +217,224 @@ function buildThinkingParam(
   return undefined;
 }
 
+// ============================================================================
+// 模型分类
+// ============================================================================
+
 /**
- * 获取 reasoning level
+ * 不支持 thinking 的模型列表
+ * 这些模型需要删除 thinking 参数
  */
-function getReasoningLevel(reasoningParam: unknown): string | undefined {
-  if (typeof reasoningParam === "string") {
-    return reasoningParam;
+const NO_THINKING_MODELS = new Set([
+  "iflow-rome-30ba3b",
+  "qwen3-coder-plus",
+  "minimax-m2.5",
+  "kimi-k2-0905",
+]);
+
+/**
+ * 支持 thinking 的 GLM 模型
+ * 需要处理 clear_thinking 参数
+ */
+const GLM_MODELS = new Set(["glm-4.7", "glm-5"]);
+
+/**
+ * DeepSeek V3.2 模型
+ * 开启 thinking 时需要切换到 reasoner 模型
+ */
+function isDeepSeekV32Model(modelId: string): boolean {
+  const normalized = normalizeModelId(modelId);
+  return normalized === "deepseek-v3.2" || normalized === "deepseek-v3.2-chat";
+}
+
+/**
+ * Kimi K2.5 模型
+ * 不支持 temperature，需要特殊处理 tool_choice
+ */
+function isKimiK25Model(modelId: string): boolean {
+  const normalized = normalizeModelId(modelId);
+  return normalized === "kimi-k2.5" || normalized.startsWith("kimi-k2.5-");
+}
+
+// ============================================================================
+// 模型特定参数处理
+// ============================================================================
+
+/**
+ * 处理不支持 thinking 的模型
+ * 删除 thinking 参数，必要时设置固定参数
+ */
+function handleNoThinkingModel(
+  result: Record<string, unknown>,
+  normalizedModelId: string,
+): Record<string, unknown> {
+  delete result["thinking"];
+
+  // iFlow-ROME-30BA3B: 固定温度参数
+  if (normalizedModelId === "iflow-rome-30ba3b") {
+    result["temperature"] = 0.7;
+    result["top_p"] = 0.8;
+    result["top_k"] = 20;
   }
-  return undefined;
+
+  return result;
+}
+
+/**
+ * 处理 DeepSeek V3.2 模型
+ * 开启 thinking 时切换到 reasoner 模型
+ */
+function handleDeepSeekV32Model(
+  result: Record<string, unknown>,
+  thinkingEnabled: boolean,
+  reasoningLevel?: string,
+): Record<string, unknown> {
+  if (thinkingEnabled) {
+    result["model"] = "deepseek-v3.2-reasoner";
+    result["thinking_mode"] = true;
+    if (reasoningLevel !== "low") {
+      result["reasoning"] = true;
+    }
+  }
+  delete result["thinking"];
+  return result;
+}
+
+/**
+ * 处理 GLM 模型（GLM-4.7 和 GLM-5）
+ * 支持交错思考、保留式思考
+ */
+function handleGlmModel(
+  result: Record<string, unknown>,
+  normalizedModelId: string,
+  thinkingParam: unknown,
+  thinkingEnabled: boolean,
+): Record<string, unknown> {
+  result["temperature"] = 1;
+  result["top_p"] = 0.95;
+  result["chat_template_kwargs"] = { enable_thinking: thinkingEnabled };
+
+  // GLM-5 额外需要 enable_thinking
+  if (normalizedModelId === "glm-5") {
+    result["enable_thinking"] = thinkingEnabled;
+  }
+
+  // 处理 thinking 参数：优先透明传递
+  if (thinkingParam !== undefined) {
+    if (isCorrectThinkingFormat(thinkingParam)) {
+      // 透明传递：格式正确，不修改
+      result["thinking"] = thinkingParam;
+    } else {
+      // 格式不匹配，需要转换
+      const normalized = normalizeThinkingParam(thinkingParam as ThinkingParam, true);
+      if (normalized) {
+        result["thinking"] = normalized;
+      } else {
+        delete result["thinking"];
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * 处理 Kimi K2 Thinking 模型
+ * 使用 thinking_mode 参数
+ */
+function handleKimiK2ThinkingModel(
+  result: Record<string, unknown>,
+  thinkingEnabled: boolean,
+): Record<string, unknown> {
+  if (thinkingEnabled) {
+    result["thinking_mode"] = true;
+  }
+  delete result["thinking"];
+  return result;
+}
+
+/**
+ * 处理 Kimi K2.5 模型
+ * 不支持 temperature，thinking + tools 时需要设置 tool_choice
+ */
+function handleKimiK25Model(
+  result: Record<string, unknown>,
+  thinkingParam: unknown,
+  thinkingEnabled: boolean,
+  hasTools: boolean,
+): Record<string, unknown> {
+  // Kimi K2.5 不接受 temperature
+  delete result["temperature"];
+  result["top_p"] = 0.95;
+  result["n"] = 1;
+  result["presence_penalty"] = 0;
+  result["frequency_penalty"] = 0;
+
+  // 处理 thinking 参数：优先透明传递
+  if (thinkingParam !== undefined) {
+    if (isCorrectThinkingFormat(thinkingParam)) {
+      // 透明传递
+      result["thinking"] = thinkingParam;
+    } else {
+      // 格式转换
+      const normalized = normalizeThinkingParam(thinkingParam as ThinkingParam, false);
+      if (normalized) {
+        result["thinking"] = normalized;
+      }
+    }
+  }
+
+  // thinking + tools 时，确保 tool_choice 为 auto
+  if (thinkingEnabled && hasTools) {
+    const currentChoice = result["tool_choice"];
+    if (!currentChoice || (currentChoice !== "auto" && currentChoice !== "none")) {
+      result["tool_choice"] = "auto";
+    }
+  }
+
+  return result;
+}
+
+/**
+ * 处理其他支持 thinking 的模型
+ * 优先透明传递，格式不匹配时转换
+ */
+function handleDefaultThinkingModel(
+  result: Record<string, unknown>,
+  thinkingParam: unknown,
+): Record<string, unknown> {
+  if (thinkingParam === undefined) {
+    return result;
+  }
+
+  if (isCorrectThinkingFormat(thinkingParam)) {
+    // 透明传递
+    result["thinking"] = thinkingParam;
+  } else {
+    // 格式转换
+    const normalized = normalizeThinkingParam(thinkingParam as ThinkingParam, false);
+    if (normalized) {
+      result["thinking"] = normalized;
+    }
+  }
+
+  return result;
 }
 
 /**
  * 应用模型特定参数
- * 参考 pi-ai: packages/ai/src/providers/iflow.ts applyModelSpecificParams
- * 参考: https://docs.bigmodel.cn/cn/guide/capabilities/thinking-mode
+ *
+ * 策略：
+ * 1. 优先透明传递 - 如果 thinking 参数已经是正确的对象格式，不修改
+ * 2. 仅在格式不匹配时转换 - 将 boolean/string 转换为对象格式
+ * 3. 模型特定处理 - 某些模型需要特殊处理（如 DeepSeek 切换模型）
+ *
+ * @param modelId - 模型 ID
+ * @param params - 原始请求参数
+ * @param hasTools - 是否包含工具
+ * @returns 处理后的请求参数
  */
-function applyModelSpecificParams(
+export function applyModelSpecificParams(
   modelId: string,
   params: Record<string, unknown>,
   hasTools: boolean,
@@ -239,108 +442,36 @@ function applyModelSpecificParams(
   const result: Record<string, unknown> = { ...params };
   const normalizedModelId = normalizeModelId(modelId);
   const thinkingParam = params["thinking"];
-  const reasoningLevel = getReasoningLevel(params["reasoning"]);
+  const reasoningLevel = params["reasoning"] as string | undefined;
   const thinkingEnabled = isThinkingEnabled(thinkingParam);
 
-  // iFlow-ROME-30BA3B: 特定温度参数
-  if (normalizedModelId === "iflow-rome-30ba3b") {
-    result["temperature"] = 0.7;
-    result["top_p"] = 0.8;
-    result["top_k"] = 20;
-    delete result["thinking"];
-    return result;
+  // ========== 分组 1: 不支持 thinking 的模型 ==========
+  if (NO_THINKING_MODELS.has(normalizedModelId)) {
+    return handleNoThinkingModel(result, normalizedModelId);
   }
 
-  // GLM-4.7: 支持交错思考、保留式思考
-  // thinking: { type: "enabled" | "disabled", clear_thinking?: boolean }
-  if (normalizedModelId === "glm-4.7") {
-    result["temperature"] = 1;
-    result["top_p"] = 0.95;
-    result["chat_template_kwargs"] = { enable_thinking: thinkingEnabled };
-
-    if (thinkingParam !== undefined) {
-      const thinking = buildThinkingParam(thinkingParam, modelId);
-      if (thinking) {
-        result["thinking"] = thinking;
-      } else {
-        delete result["thinking"];
-      }
-    }
-    return result;
-  }
-
-  // DeepSeek V3.2: 切换到 reasoner 模型
+  // ========== 分组 2: DeepSeek V3.2 - 切换模型 ==========
   if (isDeepSeekV32Model(normalizedModelId)) {
-    if (thinkingEnabled) {
-      result["model"] = "deepseek-v3.2-reasoner";
-      result["thinking_mode"] = true;
-      if (reasoningLevel !== "low") {
-        result["reasoning"] = true;
-      }
-    }
-    delete result["thinking"];
-    return result;
+    return handleDeepSeekV32Model(result, thinkingEnabled, reasoningLevel);
   }
 
-  // GLM-5: 多种格式并存，支持交错思考
-  if (normalizedModelId === "glm-5") {
-    result["temperature"] = 1;
-    result["top_p"] = 0.95;
-    result["chat_template_kwargs"] = { enable_thinking: thinkingEnabled };
-    result["enable_thinking"] = thinkingEnabled;
-
-    if (thinkingParam !== undefined) {
-      const thinking = buildThinkingParam(thinkingParam, modelId);
-      if (thinking) {
-        result["thinking"] = thinking;
-      } else {
-        delete result["thinking"];
-      }
-    }
-    return result;
+  // ========== 分组 3: GLM 模型 ==========
+  if (GLM_MODELS.has(normalizedModelId)) {
+    return handleGlmModel(result, normalizedModelId, thinkingParam, thinkingEnabled);
   }
 
-  // Kimi K2 Thinking
+  // ========== 分组 4: Kimi K2 Thinking ==========
   if (normalizedModelId === "kimi-k2-thinking") {
-    if (thinkingEnabled) {
-      result["thinking_mode"] = true;
-    }
-    delete result["thinking"];
-    return result;
+    return handleKimiK2ThinkingModel(result, thinkingEnabled);
   }
 
-  // Kimi K2.5: 特定参数
+  // ========== 分组 5: Kimi K2.5 ==========
   if (isKimiK25Model(normalizedModelId)) {
-    delete result["temperature"]; // Kimi K2.5 不接受 temperature
-    result["top_p"] = 0.95;
-    result["n"] = 1;
-    result["presence_penalty"] = 0;
-    result["frequency_penalty"] = 0;
-
-    if (thinkingParam !== undefined) {
-      const thinking = buildThinkingParam(thinkingParam, modelId);
-      if (thinking) {
-        result["thinking"] = thinking;
-      }
-    }
-    if (thinkingEnabled && hasTools) {
-      const currentChoice = result["tool_choice"];
-      if (!currentChoice || (currentChoice !== "auto" && currentChoice !== "none")) {
-        result["tool_choice"] = "auto";
-      }
-    }
-    return result;
+    return handleKimiK25Model(result, thinkingParam, thinkingEnabled, hasTools);
   }
 
-  // 其他模型: 默认 thinking 格式
-  if (thinkingParam !== undefined) {
-    const thinking = buildThinkingParam(thinkingParam, modelId);
-    if (thinking) {
-      result["thinking"] = thinking;
-    }
-  }
-
-  return result;
+  // ========== 分组 6: 其他模型 - 默认 thinking 处理 ==========
+  return handleDefaultThinkingModel(result, thinkingParam);
 }
 
 /**
@@ -372,15 +503,69 @@ export function buildModel(params: {
 // ============================================================================
 
 export const MODELS = [
-  buildModel({ id: "deepseek-v3.2", name: "DeepSeek-V3.2", reasoning: true, contextWindow: 128000, maxTokens: 64000 }),
-  buildModel({ id: "glm-4.7", name: "GLM-4.7", reasoning: true, contextWindow: 200000, maxTokens: 32000 }),
-  buildModel({ id: "glm-5", name: "GLM-5", reasoning: true, contextWindow: 170000, maxTokens: 32000 }),
-  buildModel({ id: "iFlow-ROME-30BA3B", name: "iFlow-ROME-30BA3B", reasoning: false, contextWindow: 256000, maxTokens: 64000 }),
-  buildModel({ id: "kimi-k2-0905", name: "Kimi-K2-0905", reasoning: true, contextWindow: 256000, maxTokens: 32000 }),
-  buildModel({ id: "kimi-k2-thinking", name: "Kimi-K2-Thinking", reasoning: true, contextWindow: 256000, maxTokens: 32000 }),
-  buildModel({ id: "kimi-k2.5", name: "Kimi K2.5", reasoning: true, contextWindow: 262144, maxTokens: 32768 }),
-  buildModel({ id: "minimax-m2.5", name: "MiniMax-M2.5", reasoning: false, contextWindow: 128000, maxTokens: 64000 }),
-  buildModel({ id: "qwen3-coder-plus", name: "Qwen3-Coder-Plus", reasoning: false, contextWindow: 256000, maxTokens: 64000 }),
+  buildModel({
+    id: "deepseek-v3.2",
+    name: "DeepSeek-V3.2",
+    reasoning: true,
+    contextWindow: 128000,
+    maxTokens: 64000,
+  }),
+  buildModel({
+    id: "glm-4.7",
+    name: "GLM-4.7",
+    reasoning: true,
+    contextWindow: 200000,
+    maxTokens: 32000,
+  }),
+  buildModel({
+    id: "glm-5",
+    name: "GLM-5",
+    reasoning: true,
+    contextWindow: 170000,
+    maxTokens: 32000,
+  }),
+  buildModel({
+    id: "iFlow-ROME-30BA3B",
+    name: "iFlow-ROME-30BA3B",
+    reasoning: false,
+    contextWindow: 256000,
+    maxTokens: 64000,
+  }),
+  buildModel({
+    id: "kimi-k2-0905",
+    name: "Kimi-K2-0905",
+    reasoning: true,
+    contextWindow: 256000,
+    maxTokens: 32000,
+  }),
+  buildModel({
+    id: "kimi-k2-thinking",
+    name: "Kimi-K2-Thinking",
+    reasoning: true,
+    contextWindow: 256000,
+    maxTokens: 32000,
+  }),
+  buildModel({
+    id: "kimi-k2.5",
+    name: "Kimi K2.5",
+    reasoning: true,
+    contextWindow: 262144,
+    maxTokens: 32768,
+  }),
+  buildModel({
+    id: "minimax-m2.5",
+    name: "MiniMax-M2.5",
+    reasoning: false,
+    contextWindow: 128000,
+    maxTokens: 64000,
+  }),
+  buildModel({
+    id: "qwen3-coder-plus",
+    name: "Qwen3-Coder-Plus",
+    reasoning: false,
+    contextWindow: 256000,
+    maxTokens: 64000,
+  }),
 ];
 
 // ============================================================================
@@ -498,7 +683,9 @@ function createHttpHandler(logger: PluginLogger) {
     const hasTools = Array.isArray(parsed.data["tools"]) && parsed.data["tools"].length > 0;
     const requestParams = applyModelSpecificParams(model ?? "", baseParams, hasTools);
 
-    logger.debug?.(`iflow-auth: request model=${requestParams["model"]} stream=${isStream} messages=${messages.length}`);
+    logger.debug?.(
+      `iflow-auth: request model=${requestParams["model"]} stream=${isStream} messages=${messages.length}`,
+    );
     if (requestParams["thinking"]) {
       logger.debug?.(`iflow-auth: thinking=${JSON.stringify(requestParams["thinking"])}`);
     }
@@ -623,7 +810,9 @@ const iflowAuthPlugin = {
               const gatewayPort = process.env["OPENCLAW_GATEWAY_PORT"] ?? "18789";
               const baseUrl = `http://127.0.0.1:${gatewayPort}/iflow/v1`;
 
-              api.logger.info?.(`iflow-auth: storing API key prefix=${userInfo.apiKey.substring(0, 10)}... length=${userInfo.apiKey.length}`);
+              api.logger.info?.(
+                `iflow-auth: storing API key prefix=${userInfo.apiKey.substring(0, 10)}... length=${userInfo.apiKey.length}`,
+              );
 
               return {
                 profiles: [
@@ -662,10 +851,7 @@ const iflowAuthPlugin = {
                   },
                 },
                 defaultModel: `${PROVIDER_ID}/glm-5`,
-                notes: [
-                  `API key: ${userInfo.apiKey.substring(0, 10)}...`,
-                  `Proxy: ${baseUrl}`,
-                ],
+                notes: [`API key: ${userInfo.apiKey.substring(0, 10)}...`, `Proxy: ${baseUrl}`],
               };
             } catch (err) {
               const errorMsg = err instanceof Error ? err.message : String(err);

@@ -7,6 +7,12 @@ import {
   parseRequestBody,
   buildModel,
   extractApiKey,
+  // Thinking 参数处理函数
+  normalizeModelId,
+  isThinkingEnabled,
+  isCorrectThinkingFormat,
+  normalizeThinkingParam,
+  applyModelSpecificParams,
 } from "./index.js";
 
 describe("generateSignature", () => {
@@ -125,9 +131,7 @@ describe("generateSessionIdFromMessages", () => {
 
   it("内容相同但格式不同应该生成相同 session id", () => {
     // 字符串内容
-    const id1 = generateSessionIdFromMessages([
-      { role: "user", content: "Same text" },
-    ]);
+    const id1 = generateSessionIdFromMessages([{ role: "user", content: "Same text" }]);
 
     // 多部分内容
     const id2 = generateSessionIdFromMessages([
@@ -232,5 +236,244 @@ describe("buildModel", () => {
     expect(model.reasoning).toBe(false);
     expect(model.contextWindow).toBe(128000);
     expect(model.maxTokens).toBe(8192);
+  });
+});
+
+// ============================================================================
+// Thinking 参数处理测试
+// ============================================================================
+
+describe("normalizeModelId", () => {
+  it("应该标准化模型 ID", () => {
+    expect(normalizeModelId("GLM-4.7")).toBe("glm-4.7");
+    expect(normalizeModelId("  DeepSeek-V3.2  ")).toBe("deepseek-v3.2");
+    expect(normalizeModelId("kimi-k2.5")).toBe("kimi-k2.5");
+  });
+});
+
+describe("isThinkingEnabled", () => {
+  it("boolean 格式", () => {
+    expect(isThinkingEnabled(true)).toBe(true);
+    expect(isThinkingEnabled(false)).toBe(false);
+  });
+
+  it("string 格式", () => {
+    expect(isThinkingEnabled("off")).toBe(false);
+    expect(isThinkingEnabled("low")).toBe(true);
+    expect(isThinkingEnabled("medium")).toBe(true);
+    expect(isThinkingEnabled("high")).toBe(true);
+  });
+
+  it("object 格式", () => {
+    expect(isThinkingEnabled({ type: "enabled" })).toBe(true);
+    expect(isThinkingEnabled({ type: "disabled" })).toBe(false);
+  });
+
+  it("undefined 返回 false", () => {
+    expect(isThinkingEnabled(undefined)).toBe(false);
+  });
+});
+
+describe("isCorrectThinkingFormat", () => {
+  it("正确格式应该返回 true", () => {
+    expect(isCorrectThinkingFormat({ type: "enabled" })).toBe(true);
+    expect(isCorrectThinkingFormat({ type: "disabled" })).toBe(true);
+    expect(isCorrectThinkingFormat({ type: "enabled", clear_thinking: false })).toBe(true);
+  });
+
+  it("错误格式应该返回 false", () => {
+    expect(isCorrectThinkingFormat(true)).toBe(false);
+    expect(isCorrectThinkingFormat("high")).toBe(false);
+    expect(isCorrectThinkingFormat({})).toBe(false);
+    expect(isCorrectThinkingFormat({ type: "invalid" })).toBe(false);
+    expect(isCorrectThinkingFormat(null)).toBe(false);
+  });
+});
+
+describe("normalizeThinkingParam", () => {
+  it("boolean 转换", () => {
+    expect(normalizeThinkingParam(true, false)).toEqual({ type: "enabled" });
+    expect(normalizeThinkingParam(false, false)).toEqual({ type: "disabled" });
+  });
+
+  it("string 转换", () => {
+    expect(normalizeThinkingParam("off", false)).toEqual({ type: "disabled" });
+    expect(normalizeThinkingParam("low", false)).toEqual({ type: "enabled" });
+    expect(normalizeThinkingParam("medium", false)).toEqual({ type: "enabled" });
+    expect(normalizeThinkingParam("high", false)).toEqual({ type: "enabled" });
+  });
+
+  it("GLM 模型应该添加 clear_thinking", () => {
+    expect(normalizeThinkingParam(true, true)).toEqual({ type: "enabled", clear_thinking: false });
+    expect(normalizeThinkingParam("high", true)).toEqual({
+      type: "enabled",
+      clear_thinking: false,
+    });
+    expect(normalizeThinkingParam(false, true)).toEqual({ type: "disabled" });
+  });
+
+  it("对象格式应该保留", () => {
+    expect(normalizeThinkingParam({ type: "enabled", clear_thinking: true }, true)).toEqual({
+      type: "enabled",
+      clear_thinking: true,
+    });
+    expect(normalizeThinkingParam({ type: "disabled" }, true)).toEqual({ type: "disabled" });
+  });
+});
+
+describe("applyModelSpecificParams", () => {
+  // ========== 分组 1: 不支持 thinking 的模型 ==========
+  describe("不支持 thinking 的模型", () => {
+    it("iFlow-ROME-30BA3B 应该删除 thinking 并设置固定参数", () => {
+      const result = applyModelSpecificParams(
+        "iFlow-ROME-30BA3B",
+        { model: "iFlow-ROME-30BA3B", thinking: { type: "enabled" } },
+        false,
+      );
+      expect(result).not.toHaveProperty("thinking");
+      expect(result).toHaveProperty("temperature", 0.7);
+      expect(result).toHaveProperty("top_p", 0.8);
+      expect(result).toHaveProperty("top_k", 20);
+    });
+
+    it("Qwen3-Coder-Plus 应该删除 thinking", () => {
+      const result = applyModelSpecificParams(
+        "qwen3-coder-plus",
+        { model: "qwen3-coder-plus", thinking: true },
+        false,
+      );
+      expect(result).not.toHaveProperty("thinking");
+    });
+  });
+
+  // ========== 分组 2: DeepSeek V3.2 ==========
+  describe("DeepSeek V3.2", () => {
+    it("启用 thinking 时应该切换到 reasoner 模型", () => {
+      const result = applyModelSpecificParams(
+        "deepseek-v3.2",
+        { model: "deepseek-v3.2", thinking: true },
+        false,
+      );
+      expect(result).toHaveProperty("model", "deepseek-v3.2-reasoner");
+      expect(result).toHaveProperty("thinking_mode", true);
+      expect(result).not.toHaveProperty("thinking");
+    });
+
+    it("禁用 thinking 时不应该切换模型", () => {
+      const result = applyModelSpecificParams(
+        "deepseek-v3.2",
+        { model: "deepseek-v3.2", thinking: false },
+        false,
+      );
+      expect(result).toHaveProperty("model", "deepseek-v3.2");
+      expect(result).not.toHaveProperty("thinking_mode");
+      expect(result).not.toHaveProperty("thinking");
+    });
+  });
+
+  // ========== 分组 3: GLM 模型 ==========
+  describe("GLM 模型", () => {
+    it("GLM-4.7 应该设置 chat_template_kwargs", () => {
+      const result = applyModelSpecificParams(
+        "glm-4.7",
+        { model: "glm-4.7", thinking: true },
+        false,
+      );
+      expect(result).toHaveProperty("temperature", 1);
+      expect(result).toHaveProperty("top_p", 0.95);
+      expect(result).toHaveProperty("chat_template_kwargs", { enable_thinking: true });
+    });
+
+    it("GLM-4.7 透明传递：对象格式不修改", () => {
+      const result = applyModelSpecificParams(
+        "glm-4.7",
+        { model: "glm-4.7", thinking: { type: "enabled", clear_thinking: true } },
+        false,
+      );
+      expect(result).toHaveProperty("thinking", { type: "enabled", clear_thinking: true });
+    });
+
+    it("GLM-4.7 格式转换：boolean 转 object", () => {
+      const result = applyModelSpecificParams(
+        "glm-4.7",
+        { model: "glm-4.7", thinking: true },
+        false,
+      );
+      expect(result).toHaveProperty("thinking");
+      expect((result["thinking"] as { type: string }).type).toBe("enabled");
+      expect((result["thinking"] as { clear_thinking?: boolean }).clear_thinking).toBe(false);
+    });
+
+    it("GLM-5 应该同时设置 enable_thinking", () => {
+      const result = applyModelSpecificParams("glm-5", { model: "glm-5", thinking: true }, false);
+      expect(result).toHaveProperty("enable_thinking", true);
+      expect(result).toHaveProperty("chat_template_kwargs", { enable_thinking: true });
+    });
+  });
+
+  // ========== 分组 5: Kimi K2.5 ==========
+  describe("Kimi K2.5", () => {
+    it("应该删除 temperature", () => {
+      const result = applyModelSpecificParams(
+        "kimi-k2.5",
+        { model: "kimi-k2.5", temperature: 0.7, thinking: true },
+        false,
+      );
+      expect(result).not.toHaveProperty("temperature");
+      expect(result).toHaveProperty("top_p", 0.95);
+    });
+
+    it("thinking + tools 时应该设置 tool_choice", () => {
+      const result = applyModelSpecificParams(
+        "kimi-k2.5",
+        { model: "kimi-k2.5", thinking: true, tools: [{ type: "function" }] },
+        true,
+      );
+      expect(result).toHaveProperty("tool_choice", "auto");
+    });
+
+    it("透明传递：对象格式不修改", () => {
+      const result = applyModelSpecificParams(
+        "kimi-k2.5",
+        { model: "kimi-k2.5", thinking: { type: "enabled" } },
+        false,
+      );
+      expect(result).toHaveProperty("thinking", { type: "enabled" });
+    });
+  });
+
+  // ========== 分组 6: 其他模型 ==========
+  describe("其他模型（默认处理）", () => {
+    it("透明传递：对象格式不修改", () => {
+      const result = applyModelSpecificParams(
+        "unknown-model",
+        { model: "unknown-model", thinking: { type: "enabled" } },
+        false,
+      );
+      expect(result).toHaveProperty("thinking", { type: "enabled" });
+    });
+
+    it("格式转换：boolean 转 object", () => {
+      const result = applyModelSpecificParams(
+        "unknown-model",
+        { model: "unknown-model", thinking: true },
+        false,
+      );
+      expect(result).toHaveProperty("thinking", { type: "enabled" });
+    });
+
+    it("格式转换：string 转 object", () => {
+      const result = applyModelSpecificParams(
+        "unknown-model",
+        { model: "unknown-model", thinking: "high" },
+        false,
+      );
+      expect(result).toHaveProperty("thinking", { type: "enabled" });
+    });
+
+    it("无 thinking 参数时不添加", () => {
+      const result = applyModelSpecificParams("unknown-model", { model: "unknown-model" }, false);
+      expect(result).not.toHaveProperty("thinking");
+    });
   });
 });

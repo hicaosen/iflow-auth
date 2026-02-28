@@ -40,9 +40,9 @@ npm install
 {
   plugins: {
     load: {
-      paths: ["/path/to/iflow-auth"]
-    }
-  }
+      paths: ["/path/to/iflow-auth"],
+    },
+  },
 }
 ```
 
@@ -81,6 +81,7 @@ openclaw models auth login --provider iflow
 ```
 
 按提示：
+
 1. 打开浏览器访问授权页面
 2. 使用手机号登录
 3. 输入获得的授权码
@@ -108,9 +109,9 @@ openclaw chat --model iflow/deepseek-v3.2
 
 ## 环境变量
 
-| 变量名                  | 说明                        | 默认值  |
-| ----------------------- | --------------------------- | ------- |
-| OPENCLAW_GATEWAY_PORT   | OpenClaw Gateway 端口       | 18789   |
+| 变量名                | 说明                  | 默认值 |
+| --------------------- | --------------------- | ------ |
+| OPENCLAW_GATEWAY_PORT | OpenClaw Gateway 端口 | 18789  |
 
 ## 工作原理
 

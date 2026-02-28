@@ -89,7 +89,6 @@ export function generateSessionIdFromMessages(
   const content = extractFirstUserContent(messages);
 
   if (!content) {
-    // 没有用户消息，使用随机 UUID
     const uuid = fallbackRandom ? fallbackRandom() : randomUUID();
     return `session-${uuid}`;
   }
@@ -112,13 +111,9 @@ export function extractApiKey(headers: Record<string, string | string[] | undefi
 /**
  * 解析请求体为 JSON
  */
-export function parseRequestBody(body: string): {
-  success: true;
-  data: Record<string, unknown>;
-} | {
-  success: false;
-  error: string;
-} {
+export function parseRequestBody(body: string):
+  | { success: true; data: Record<string, unknown> }
+  | { success: false; error: string } {
   try {
     const data = JSON.parse(body) as Record<string, unknown>;
     return { success: true, data };
@@ -128,28 +123,224 @@ export function parseRequestBody(body: string): {
 }
 
 /**
- * 构建 OpenAI 客户端配置
+ * 标准化模型 ID
  */
-export function buildOpenAIConfig(params: {
-  apiKey: string;
-  sessionId: string;
-  timestampMs: number;
-}): OpenAI {
-  return new OpenAI({
-    apiKey: params.apiKey,
-    baseURL: IFLOW_API_BASE,
-    dangerouslyAllowBrowser: true,
-    defaultHeaders: {
-      "user-agent": IFLOW_USER_AGENT,
-      "session-id": params.sessionId,
-      "x-iflow-signature": generateSignature(
-        params.sessionId,
-        params.timestampMs,
-        params.apiKey,
-      ),
-      "x-iflow-timestamp": String(params.timestampMs),
-    },
-  });
+function normalizeModelId(modelId: string): string {
+  return modelId.trim().toLowerCase();
+}
+
+/**
+ * 判断是否为 DeepSeek V3.2 模型
+ */
+function isDeepSeekV32Model(modelId: string): boolean {
+  const normalized = normalizeModelId(modelId);
+  return normalized === "deepseek-v3.2" || normalized === "deepseek-v3.2-chat";
+}
+
+/**
+ * 判断是否为 Kimi K2.5 模型
+ */
+function isKimiK25Model(modelId: string): boolean {
+  const normalized = normalizeModelId(modelId);
+  return normalized === "kimi-k2.5" || normalized.startsWith("kimi-k2.5-");
+}
+
+/**
+ * 判断 thinking 是否启用
+ */
+function isThinkingEnabled(thinkingParam: unknown): boolean {
+  if (thinkingParam === undefined) return false;
+  if (typeof thinkingParam === "boolean") return thinkingParam;
+  if (typeof thinkingParam === "string") return thinkingParam !== "off";
+  if (typeof thinkingParam === "object" && thinkingParam !== null) {
+    const obj = thinkingParam as { type?: string };
+    return obj.type === "enabled";
+  }
+  return false;
+}
+
+/**
+ * 构建 thinking 参数
+ * 支持三种格式：
+ * 1. boolean: true/false
+ * 2. string: "off"/"low"/"medium"/"high"
+ * 3. object: { type: "enabled"|"disabled", clear_thinking?: boolean }
+ */
+function buildThinkingParam(
+  thinkingParam: unknown,
+  modelId: string,
+): { type: "enabled" | "disabled"; clear_thinking?: boolean } | undefined {
+  const normalizedModelId = normalizeModelId(modelId);
+  const isGlmModel = normalizedModelId === "glm-4.7" || normalizedModelId === "glm-5";
+
+  // 已经是正确格式
+  if (typeof thinkingParam === "object" && thinkingParam !== null) {
+    const obj = thinkingParam as { type?: string; clear_thinking?: unknown };
+    if (obj.type === "enabled" || obj.type === "disabled") {
+      const result: { type: "enabled" | "disabled"; clear_thinking?: boolean } = {
+        type: obj.type,
+      };
+      // GLM 模型默认启用保留式思考（clear_thinking: false）
+      if (isGlmModel && obj.type === "enabled") {
+        result.clear_thinking = obj.clear_thinking === true ? true : false;
+      }
+      return result;
+    }
+  }
+
+  // boolean 格式转换
+  if (typeof thinkingParam === "boolean") {
+    const result: { type: "enabled" | "disabled"; clear_thinking?: boolean } = {
+      type: thinkingParam ? "enabled" : "disabled",
+    };
+    if (isGlmModel && thinkingParam) {
+      result.clear_thinking = false; // 默认启用保留式思考
+    }
+    return result;
+  }
+
+  // string 格式转换
+  if (typeof thinkingParam === "string") {
+    if (thinkingParam === "off") {
+      return { type: "disabled" };
+    }
+    const result: { type: "enabled" | "disabled"; clear_thinking?: boolean } = {
+      type: "enabled",
+    };
+    if (isGlmModel) {
+      result.clear_thinking = false; // 默认启用保留式思考
+    }
+    return result;
+  }
+
+  return undefined;
+}
+
+/**
+ * 获取 reasoning level
+ */
+function getReasoningLevel(reasoningParam: unknown): string | undefined {
+  if (typeof reasoningParam === "string") {
+    return reasoningParam;
+  }
+  return undefined;
+}
+
+/**
+ * 应用模型特定参数
+ * 参考 pi-ai: packages/ai/src/providers/iflow.ts applyModelSpecificParams
+ * 参考: https://docs.bigmodel.cn/cn/guide/capabilities/thinking-mode
+ */
+function applyModelSpecificParams(
+  modelId: string,
+  params: Record<string, unknown>,
+  hasTools: boolean,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...params };
+  const normalizedModelId = normalizeModelId(modelId);
+  const thinkingParam = params["thinking"];
+  const reasoningLevel = getReasoningLevel(params["reasoning"]);
+  const thinkingEnabled = isThinkingEnabled(thinkingParam);
+
+  // iFlow-ROME-30BA3B: 特定温度参数
+  if (normalizedModelId === "iflow-rome-30ba3b") {
+    result["temperature"] = 0.7;
+    result["top_p"] = 0.8;
+    result["top_k"] = 20;
+    delete result["thinking"];
+    return result;
+  }
+
+  // GLM-4.7: 支持交错思考、保留式思考
+  // thinking: { type: "enabled" | "disabled", clear_thinking?: boolean }
+  if (normalizedModelId === "glm-4.7") {
+    result["temperature"] = 1;
+    result["top_p"] = 0.95;
+    result["chat_template_kwargs"] = { enable_thinking: thinkingEnabled };
+
+    if (thinkingParam !== undefined) {
+      const thinking = buildThinkingParam(thinkingParam, modelId);
+      if (thinking) {
+        result["thinking"] = thinking;
+      } else {
+        delete result["thinking"];
+      }
+    }
+    return result;
+  }
+
+  // DeepSeek V3.2: 切换到 reasoner 模型
+  if (isDeepSeekV32Model(normalizedModelId)) {
+    if (thinkingEnabled) {
+      result["model"] = "deepseek-v3.2-reasoner";
+      result["thinking_mode"] = true;
+      if (reasoningLevel !== "low") {
+        result["reasoning"] = true;
+      }
+    }
+    delete result["thinking"];
+    return result;
+  }
+
+  // GLM-5: 多种格式并存，支持交错思考
+  if (normalizedModelId === "glm-5") {
+    result["temperature"] = 1;
+    result["top_p"] = 0.95;
+    result["chat_template_kwargs"] = { enable_thinking: thinkingEnabled };
+    result["enable_thinking"] = thinkingEnabled;
+
+    if (thinkingParam !== undefined) {
+      const thinking = buildThinkingParam(thinkingParam, modelId);
+      if (thinking) {
+        result["thinking"] = thinking;
+      } else {
+        delete result["thinking"];
+      }
+    }
+    return result;
+  }
+
+  // Kimi K2 Thinking
+  if (normalizedModelId === "kimi-k2-thinking") {
+    if (thinkingEnabled) {
+      result["thinking_mode"] = true;
+    }
+    delete result["thinking"];
+    return result;
+  }
+
+  // Kimi K2.5: 特定参数
+  if (isKimiK25Model(normalizedModelId)) {
+    delete result["temperature"]; // Kimi K2.5 不接受 temperature
+    result["top_p"] = 0.95;
+    result["n"] = 1;
+    result["presence_penalty"] = 0;
+    result["frequency_penalty"] = 0;
+
+    if (thinkingParam !== undefined) {
+      const thinking = buildThinkingParam(thinkingParam, modelId);
+      if (thinking) {
+        result["thinking"] = thinking;
+      }
+    }
+    if (thinkingEnabled && hasTools) {
+      const currentChoice = result["tool_choice"];
+      if (!currentChoice || (currentChoice !== "auto" && currentChoice !== "none")) {
+        result["tool_choice"] = "auto";
+      }
+    }
+    return result;
+  }
+
+  // 其他模型: 默认 thinking 格式
+  if (thinkingParam !== undefined) {
+    const thinking = buildThinkingParam(thinkingParam, modelId);
+    if (thinking) {
+      result["thinking"] = thinking;
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -172,7 +363,6 @@ export function buildModel(params: {
     maxTokens: params.maxTokens ?? 8192,
     compat: {
       supportsReasoningEffort: true,
-      thinkingFormat: "zai" as const,
     },
   };
 }
@@ -213,12 +403,10 @@ function createHttpHandler(logger: PluginLogger) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     const url = req.url ?? "";
 
-    // 检查路径前缀
     if (!url.startsWith(HTTP_PATH_PREFIX)) {
       return false;
     }
 
-    // 立即打印，确认 handler 被调用
     logger.info?.(`iflow-auth: handler invoked for ${req.method} ${url}`);
 
     const method = req.method ?? "POST";
@@ -232,9 +420,7 @@ function createHttpHandler(logger: PluginLogger) {
       return true;
     }
 
-    // Log API key prefix for debugging
     logger.debug?.(`iflow-auth: API key prefix=${apiKey.slice(0, 10)}... length=${apiKey.length}`);
-    logger.debug?.(`iflow-auth: ${method} ${path}`);
 
     const body = await readBody(req);
     const parsed = parseRequestBody(body);
@@ -255,124 +441,104 @@ function createHttpHandler(logger: PluginLogger) {
 
     const isStream = parsed.data["stream"] === true;
 
-    // 构建请求参数，透传额外参数
+    // 构建基础请求参数
     // 过滤掉 iFlow 不支持的参数
-    const unsupportedParams = ["store", "max_completion_tokens"];
-    const extraParams = Object.fromEntries(
-      Object.entries(parsed.data).filter(
-        ([k]) =>
-          !["model", "messages", "stream", "temperature", "max_tokens", "top_p", ...unsupportedParams].includes(k),
-      ),
-    );
-
-    const requestParams: OpenAI.Chat.Completions.ChatCompletionCreateParams = {
-      model: parsed.data["model"] as string,
-      messages: parsed.data["messages"] as OpenAI.Chat.Completions.ChatCompletionMessageParam[],
+    const unsupportedParams = ["store", "max_completion_tokens", "stream_options"];
+    const baseParams: Record<string, unknown> = {
+      model: parsed.data["model"],
+      messages: parsed.data["messages"],
       stream: isStream,
-      ...(parsed.data["temperature"] !== undefined
-        ? { temperature: parsed.data["temperature"] as number }
-        : {}),
-      ...(parsed.data["max_tokens"] !== undefined
-        ? { max_tokens: parsed.data["max_tokens"] as number }
-        : {}),
-      ...(parsed.data["top_p"] !== undefined
-        ? { top_p: parsed.data["top_p"] as number }
-        : {}),
-      ...extraParams,
-    } as OpenAI.Chat.Completions.ChatCompletionCreateParams;
+    };
 
-    const extraKeys = Object.keys(extraParams);
-    logger.debug?.(`iflow-auth: request model=${requestParams.model} stream=${isStream} messages=${requestParams.messages.length}${extraKeys.length ? ` extra=${extraKeys.join(",")}` : ""}`);
-
-    // Log thinking param to verify pi-ai conversion
-    if ("thinking" in extraParams) {
-      logger.debug?.(`iflow-auth: thinking param: ${JSON.stringify(extraParams["thinking"])}`);
+    // 添加可选参数
+    if (parsed.data["temperature"] !== undefined) {
+      baseParams["temperature"] = parsed.data["temperature"];
+    }
+    if (parsed.data["max_tokens"] !== undefined) {
+      baseParams["max_tokens"] = parsed.data["max_tokens"];
+    }
+    if (parsed.data["top_p"] !== undefined) {
+      baseParams["top_p"] = parsed.data["top_p"];
+    }
+    if (parsed.data["tools"] !== undefined) {
+      baseParams["tools"] = parsed.data["tools"];
+    }
+    if (parsed.data["tool_choice"] !== undefined) {
+      baseParams["tool_choice"] = parsed.data["tool_choice"];
+    }
+    if (parsed.data["thinking"] !== undefined) {
+      baseParams["thinking"] = parsed.data["thinking"];
+    }
+    if (parsed.data["reasoning"] !== undefined) {
+      baseParams["reasoning"] = parsed.data["reasoning"];
     }
 
-    // Log full request body for debugging (truncated)
-    const rawRequestBody = JSON.stringify(requestParams);
-    logger.debug?.(`iflow-auth: request body length=${rawRequestBody.length}`);
+    // 添加其他参数（排除已处理的）
+    for (const [key, value] of Object.entries(parsed.data)) {
+      if (
+        ![
+          "model",
+          "messages",
+          "stream",
+          "temperature",
+          "max_tokens",
+          "top_p",
+          "tools",
+          "tool_choice",
+          "thinking",
+          "reasoning",
+          ...unsupportedParams,
+        ].includes(key)
+      ) {
+        baseParams[key] = value;
+      }
+    }
+
+    // 应用模型特定参数
+    const hasTools = Array.isArray(parsed.data["tools"]) && parsed.data["tools"].length > 0;
+    const requestParams = applyModelSpecificParams(model ?? "", baseParams, hasTools);
+
+    logger.debug?.(`iflow-auth: request model=${requestParams["model"]} stream=${isStream} messages=${messages.length}`);
+    if (requestParams["thinking"]) {
+      logger.debug?.(`iflow-auth: thinking=${JSON.stringify(requestParams["thinking"])}`);
+    }
+
+    // 创建 OpenAI 客户端
+    const client = new OpenAI({
+      apiKey,
+      baseURL: IFLOW_API_BASE,
+      dangerouslyAllowBrowser: true,
+      defaultHeaders: {
+        "user-agent": IFLOW_USER_AGENT,
+        "session-id": sessionId,
+        "x-iflow-signature": generateSignature(sessionId, timestampMs, apiKey),
+        "x-iflow-timestamp": String(timestampMs),
+      },
+    });
 
     try {
-      // 先用原始 fetch 检查响应
-      const rawResponse = await fetch(`${IFLOW_API_BASE}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "user-agent": IFLOW_USER_AGENT,
-          "session-id": sessionId,
-          "x-iflow-signature": generateSignature(sessionId, timestampMs, apiKey),
-          "x-iflow-timestamp": String(timestampMs),
-          "Authorization": `Bearer ${apiKey}`,
-        },
-        body: rawRequestBody,
-      });
+      const stream = await client.chat.completions.create(
+        requestParams as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParams,
+      );
 
-      logger.debug?.(`iflow-auth: raw response status=${rawResponse.status} ok=${rawResponse.ok}`);
-
-      if (!rawResponse.ok) {
-        const errorBody = await rawResponse.text();
-        logger.error?.(`iflow-auth: API error ${rawResponse.status}: ${errorBody.slice(0, 500)}`);
-        res.statusCode = rawResponse.status;
-        res.end(JSON.stringify({ error: { message: errorBody, status: rawResponse.status } }));
-        return true;
-      }
-
-      // 流式响应直接转发
       if (isStream) {
-        logger.debug?.(`iflow-auth: streaming response for ${sessionId}`);
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Connection", "keep-alive");
 
-        if (!rawResponse.body) {
-          logger.error?.(`iflow-auth: no response body`);
-          res.statusCode = 500;
-          res.end(JSON.stringify({ error: { message: "No response body" } }));
-          return true;
-        }
-
-        const reader = rawResponse.body.getReader();
-        const decoder = new TextDecoder();
         let chunkCount = 0;
-
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-
-            const chunk = decoder.decode(value, { stream: true });
-            chunkCount++;
-            logger.debug?.(`iflow-auth: raw chunk ${chunkCount}: ${chunk.slice(0, 200)}...`);
-
-            // 检查第一个 chunk 是否是 iFlow 错误格式
-            if (chunkCount === 1) {
-              const errorMatch = chunk.match(/^\s*\{"status":"(\d+)","msg":"([^"]+)"/);
-              if (errorMatch) {
-                const status = parseInt(errorMatch[1] ?? "500", 10);
-                const msg = errorMatch[2] ?? "Unknown error";
-                logger.error?.(`iflow-auth: iFlow error ${status}: ${msg}`);
-                res.statusCode = status === 434 ? 401 : status;
-                res.setHeader("Content-Type", "application/json");
-                res.end(JSON.stringify({ error: { message: msg, status } }));
-                return true;
-              }
-            }
-
-            res.write(chunk);
-          }
-          logger.debug?.(`iflow-auth: stream done, ${chunkCount} chunks`);
-          res.end();
-        } catch (streamErr) {
-          logger.error?.(`iflow-auth: stream error after ${chunkCount} chunks: ${String(streamErr)}`);
-          throw streamErr;
+        for await (const chunk of stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>) {
+          chunkCount++;
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
         }
+        res.write("data: [DONE]\n\n");
+        res.end();
+        logger.debug?.(`iflow-auth: stream done, ${chunkCount} chunks`);
       } else {
-        // 非流式响应
-        const responseText = await rawResponse.text();
-        logger.debug?.(`iflow-auth: completed ${sessionId}, response length=${responseText.length}`);
+        const completion = stream as OpenAI.Chat.Completions.ChatCompletion;
         res.setHeader("Content-Type", "application/json");
-        res.end(responseText);
+        res.end(JSON.stringify(completion));
+        logger.debug?.(`iflow-auth: completed, id=${completion.id}`);
       }
     } catch (error) {
       if (error instanceof OpenAI.APIError) {
@@ -411,7 +577,7 @@ const iflowAuthPlugin = {
   register(api: OpenClawPluginApi) {
     api.logger.info("iflow-auth: plugin registered");
 
-    // 注册 HTTP handler（处理 /iflow/v1/* 路径前缀）
+    // 注册 HTTP handler
     api.registerHttpHandler(createHttpHandler(api.logger));
 
     api.registerProvider({
@@ -428,7 +594,6 @@ const iflowAuthPlugin = {
           run: async (ctx: ProviderAuthContext): Promise<ProviderAuthResult> => {
             const progress = ctx.prompter.progress("Starting iFlow OAuth...");
             try {
-              // 构建 OAuth URL
               const state = Buffer.from(randomUUID()).toString("base64url");
               const authorizationUrl = buildAuthorizationUrl(state);
 
@@ -467,10 +632,9 @@ const iflowAuthPlugin = {
                     credential: {
                       type: "oauth",
                       provider: PROVIDER_ID,
-                      access: userInfo.apiKey,  // iFlow API key (used for requests)
+                      access: userInfo.apiKey,
                       refresh: tokens.refreshToken,
                       expires: Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000,
-                      // Store accessToken for refresh flow
                       accessToken: tokens.accessToken,
                     },
                   },
@@ -520,14 +684,12 @@ const iflowAuthPlugin = {
       },
       refreshOAuth: async (cred) => {
         api.logger.info?.("iflow-auth: refreshing OAuth token");
-        // Use stored refresh token to get new access token
         const tokens = await refreshIflowToken(cred.refresh);
-        // Get new apiKey with new access token
         const newUserInfo = await getUserInfo(tokens.accessToken);
         return {
           type: "oauth",
           provider: PROVIDER_ID,
-          access: newUserInfo.apiKey,  // New API key
+          access: newUserInfo.apiKey,
           refresh: tokens.refreshToken,
           expires: Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000,
           accessToken: tokens.accessToken,

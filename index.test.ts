@@ -222,7 +222,6 @@ describe("buildModel", () => {
       maxTokens: 4000,
       compat: {
         supportsReasoningEffort: true,
-        thinkingFormat: "zai",
       },
     });
   });

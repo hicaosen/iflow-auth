@@ -256,11 +256,28 @@ function createHttpHandler(logger: PluginLogger) {
     const isStream = parsed.data["stream"] === true;
 
     // 构建请求参数，透传额外参数
+    // 过滤掉 iFlow 不支持的参数
+    const unsupportedParams = ["store", "max_completion_tokens"];
     const extraParams = Object.fromEntries(
       Object.entries(parsed.data).filter(
-        ([k]) => !["model", "messages", "stream", "temperature", "max_tokens", "top_p"].includes(k),
+        ([k]) =>
+          !["model", "messages", "stream", "temperature", "max_tokens", "top_p", ...unsupportedParams].includes(k),
       ),
     );
+
+    // 转换 thinking 参数为 iFlow 格式
+    // OpenClaw 可能传递 thinking: true/false 或 thinking: "low"/"medium"/"high"
+    // iFlow 需要 thinking: { type: "enabled" | "disabled" }
+    const thinkingParam = extraParams["thinking"];
+    if (thinkingParam !== undefined) {
+      if (typeof thinkingParam === "boolean") {
+        extraParams["thinking"] = { type: thinkingParam ? "enabled" : "disabled" };
+      } else if (typeof thinkingParam === "string") {
+        // "low", "medium", "high" 等都视为启用 thinking
+        extraParams["thinking"] = { type: "enabled" };
+      }
+      // 如果已经是 { type: "enabled" | "disabled" } 格式，保持不变
+    }
 
     const requestParams: OpenAI.Chat.Completions.ChatCompletionCreateParams = {
       model: parsed.data["model"] as string,
@@ -281,9 +298,17 @@ function createHttpHandler(logger: PluginLogger) {
     const extraKeys = Object.keys(extraParams);
     logger.debug?.(`iflow-auth: request model=${requestParams.model} stream=${isStream} messages=${requestParams.messages.length}${extraKeys.length ? ` extra=${extraKeys.join(",")}` : ""}`);
 
+    // Log thinking param specifically
+    if ("thinking" in extraParams) {
+      logger.debug?.(`iflow-auth: thinking param: ${JSON.stringify(extraParams["thinking"])}`);
+    }
+
+    // Log full request body for debugging (truncated)
+    const rawRequestBody = JSON.stringify(requestParams);
+    logger.debug?.(`iflow-auth: request body length=${rawRequestBody.length}`);
+
     try {
       // 先用原始 fetch 检查响应
-      const rawRequestBody = JSON.stringify(requestParams);
       const rawResponse = await fetch(`${IFLOW_API_BASE}/chat/completions`, {
         method: "POST",
         headers: {

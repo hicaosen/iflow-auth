@@ -1,5 +1,6 @@
 import type {
   OpenClawPluginApi,
+  PluginLogger,
   ProviderAuthContext,
   ProviderAuthResult,
 } from "openclaw/plugin-sdk";
@@ -206,100 +207,112 @@ async function readBody(req: IncomingMessage): Promise<string> {
 }
 
 /**
- * HTTP Handler：处理 /iflow/v1/* 路径前缀
- * 返回 boolean 表示是否处理了请求
+ * 创建 HTTP Handler
  */
-async function httpHandler(
-  req: IncomingMessage,
-  res: ServerResponse,
-): Promise<boolean> {
-  const url = req.url ?? "";
+function createHttpHandler(logger: PluginLogger) {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+    const url = req.url ?? "";
 
-  // 检查路径前缀
-  if (!url.startsWith(HTTP_PATH_PREFIX)) {
-    return false;
-  }
+    // 检查路径前缀
+    if (!url.startsWith(HTTP_PATH_PREFIX)) {
+      return false;
+    }
 
-  const apiKey = extractApiKey(req.headers);
-  if (!apiKey) {
-    res.statusCode = 401;
-    res.end(JSON.stringify({ error: { message: "Missing API key" } }));
-    return true;
-  }
+    const method = req.method ?? "POST";
+    const path = url.slice(HTTP_PATH_PREFIX.length) || "/";
+    const apiKey = extractApiKey(req.headers);
 
-  const body = await readBody(req);
-  const parsed = parseRequestBody(body);
+    if (!apiKey) {
+      logger.warn?.(`iflow-auth: missing API key for ${method} ${path}`);
+      res.statusCode = 401;
+      res.end(JSON.stringify({ error: { message: "Missing API key" } }));
+      return true;
+    }
 
-  if (!parsed.success) {
-    res.statusCode = 400;
-    res.end(JSON.stringify({ error: { message: parsed.error } }));
-    return true;
-  }
+    logger.debug?.(`iflow-auth: ${method} ${path}`);
 
-  const messages = (parsed.data["messages"] as unknown[]) ?? [];
-  const sessionId = generateSessionIdFromMessages(messages);
-  const timestampMs = Date.now();
+    const body = await readBody(req);
+    const parsed = parseRequestBody(body);
 
-  const client = buildOpenAIConfig({ apiKey, sessionId, timestampMs });
-  const isStream = parsed.data["stream"] === true;
+    if (!parsed.success) {
+      logger.warn?.(`iflow-auth: invalid JSON body: ${parsed.error}`);
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: { message: parsed.error } }));
+      return true;
+    }
 
-  try {
-    const stream = await client.chat.completions.create({
-      model: parsed.data["model"] as string,
-      messages: parsed.data["messages"] as OpenAI.Chat.Completions.ChatCompletionMessageParam[],
-      stream: isStream,
-      ...(parsed.data["temperature"] !== undefined
-        ? { temperature: parsed.data["temperature"] as number }
-        : {}),
-      ...(parsed.data["max_tokens"] !== undefined
-        ? { max_tokens: parsed.data["max_tokens"] as number }
-        : {}),
-      ...(parsed.data["top_p"] !== undefined
-        ? { top_p: parsed.data["top_p"] as number }
-        : {}),
-      ...Object.fromEntries(
-        Object.entries(parsed.data).filter(
-          ([k]) =>
-            !["model", "messages", "stream", "temperature", "max_tokens", "top_p"].includes(k),
+    const messages = (parsed.data["messages"] as unknown[]) ?? [];
+    const model = parsed.data["model"] as string | undefined;
+    const sessionId = generateSessionIdFromMessages(messages);
+    const timestampMs = Date.now();
+
+    logger.debug?.(`iflow-auth: model=${model} sessionId=${sessionId}`);
+
+    const client = buildOpenAIConfig({ apiKey, sessionId, timestampMs });
+    const isStream = parsed.data["stream"] === true;
+
+    try {
+      const stream = await client.chat.completions.create({
+        model: parsed.data["model"] as string,
+        messages: parsed.data["messages"] as OpenAI.Chat.Completions.ChatCompletionMessageParam[],
+        stream: isStream,
+        ...(parsed.data["temperature"] !== undefined
+          ? { temperature: parsed.data["temperature"] as number }
+          : {}),
+        ...(parsed.data["max_tokens"] !== undefined
+          ? { max_tokens: parsed.data["max_tokens"] as number }
+          : {}),
+        ...(parsed.data["top_p"] !== undefined
+          ? { top_p: parsed.data["top_p"] as number }
+          : {}),
+        ...Object.fromEntries(
+          Object.entries(parsed.data).filter(
+            ([k]) =>
+              !["model", "messages", "stream", "temperature", "max_tokens", "top_p"].includes(k),
+          ),
         ),
-      ),
-    } as OpenAI.Chat.Completions.ChatCompletionCreateParams);
+      } as OpenAI.Chat.Completions.ChatCompletionCreateParams);
 
-    if (isStream) {
-      res.setHeader("Content-Type", "text/event-stream");
-      res.setHeader("Cache-Control", "no-cache");
-      res.setHeader("Connection", "keep-alive");
+      if (isStream) {
+        logger.debug?.(`iflow-auth: streaming response for ${sessionId}`);
+        res.setHeader("Content-Type", "text/event-stream");
+        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Connection", "keep-alive");
 
-      for await (const chunk of stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>) {
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        for await (const chunk of stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>) {
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        }
+        res.write("data: [DONE]\n\n");
+        res.end();
+      } else {
+        logger.debug?.(`iflow-auth: completed ${sessionId}`);
+        const completion = stream as OpenAI.Chat.Completions.ChatCompletion;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(completion));
       }
-      res.write("data: [DONE]\n\n");
-      res.end();
-    } else {
-      const completion = stream as OpenAI.Chat.Completions.ChatCompletion;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify(completion));
+    } catch (error) {
+      if (error instanceof OpenAI.APIError) {
+        logger.error?.(`iflow-auth: API error ${error.status}: ${error.message}`);
+        res.statusCode = error.status ?? 500;
+        res.end(
+          JSON.stringify({
+            error: {
+              message: error.message,
+              type: error.name,
+              code: error.code,
+            },
+          }),
+        );
+      } else {
+        const message = error instanceof Error ? error.message : String(error);
+        logger.error?.(`iflow-auth: proxy error: ${message}`);
+        res.statusCode = 500;
+        res.end(JSON.stringify({ error: { message, type: "proxy_error" } }));
+      }
     }
-  } catch (error) {
-    if (error instanceof OpenAI.APIError) {
-      res.statusCode = error.status ?? 500;
-      res.end(
-        JSON.stringify({
-          error: {
-            message: error.message,
-            type: error.name,
-            code: error.code,
-          },
-        }),
-      );
-    } else {
-      const message = error instanceof Error ? error.message : String(error);
-      res.statusCode = 500;
-      res.end(JSON.stringify({ error: { message, type: "proxy_error" } }));
-    }
-  }
 
-  return true;
+    return true;
+  };
 }
 
 // ============================================================================
@@ -312,8 +325,10 @@ const iflowAuthPlugin = {
   description: "OAuth flow for iFlow models",
   configSchema: emptyPluginConfigSchema(),
   register(api: OpenClawPluginApi) {
+    api.logger.info("iflow-auth: plugin registered");
+
     // 注册 HTTP handler（处理 /iflow/v1/* 路径前缀）
-    api.registerHttpHandler(httpHandler);
+    api.registerHttpHandler(createHttpHandler(api.logger));
 
     api.registerProvider({
       id: PROVIDER_ID,
@@ -349,6 +364,8 @@ const iflowAuthPlugin = {
               const userInfo = await getUserInfo(tokens.accessToken);
 
               progress.stop("iFlow OAuth complete");
+
+              api.logger.info?.(`iflow-auth: logged in as ${userInfo.userName ?? "unknown"}`);
 
               if (userInfo.userName) {
                 await ctx.prompter.note(`Logged in as ${userInfo.userName}`, "iFlow");
@@ -400,6 +417,7 @@ const iflowAuthPlugin = {
               };
             } catch (err) {
               const errorMsg = err instanceof Error ? err.message : String(err);
+              api.logger.error?.(`iflow-auth: OAuth failed: ${errorMsg}`);
               progress.stop(`iFlow OAuth failed: ${errorMsg}`);
               throw err;
             }
@@ -413,6 +431,7 @@ const iflowAuthPlugin = {
         throw new Error("Invalid credential type");
       },
       refreshOAuth: async (cred) => {
+        api.logger.info?.("iflow-auth: refreshing OAuth token");
         const tokens = await refreshIflowToken(cred.refresh);
         return {
           type: "oauth",

@@ -20,8 +20,46 @@ function generateSignature(sessionId: string, timestampMs: number, apiKey: strin
   return createHmac("sha256", apiKey).update(`iFlow-Cli:${sessionId}:${timestampMs}`).digest("hex");
 }
 
-function generateSessionId(): string {
-  return `session-${randomUUID()}`;
+// 基于第一条用户消息生成确定性的 session id
+// 格式: session-{uuid}，其中 uuid 由消息内容哈希生成
+function generateSessionIdFromMessages(messages: unknown[]): string {
+  // 查找第一条用户消息
+  const firstUserMsg = messages.find((m): m is Record<string, unknown> => {
+    if (!m || typeof m !== "object") return false;
+    return "role" in m && m.role === "user";
+  });
+
+  if (!firstUserMsg) {
+    // 没有用户消息，使用随机 UUID
+    return `session-${randomUUID()}`;
+  }
+
+  // 提取消息内容
+  let content = "";
+  const msgContent = firstUserMsg["content"];
+  if (typeof msgContent === "string") {
+    content = msgContent;
+  } else if (Array.isArray(msgContent)) {
+    const textPart = msgContent.find(
+      (p): p is { type: string; text: string } =>
+        p && typeof p === "object" && "type" in p && p.type === "text" && "text" in p
+    );
+    content = textPart?.text ?? "";
+  }
+
+  if (!content) {
+    return `session-${randomUUID()}`;
+  }
+
+  // SHA-256 哈希后格式化为 UUID 格式
+  const hash = createHmac("sha256", "iflow-session")
+    .update(content)
+    .digest("hex");
+
+  // 格式化为 UUID: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+  const uuid = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20, 32)}`;
+
+  return `session-${uuid}`;
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -52,7 +90,7 @@ function isIFlowError(body: string): { isError: boolean; status?: number; messag
 // 存储 API key（OAuth 成功后设置）
 let currentApiKey: string | null = null;
 
-// HTTP Route Handler: 只处理 /plugins/iflow-auth/v1/* 路径
+// HTTP Route Handler: 只处理 /iflow/v1/* 路径
 async function httpRouteHandler(
   req: IncomingMessage,
   res: ServerResponse,
@@ -67,12 +105,21 @@ async function httpRouteHandler(
   const url = req.url ?? "";
   const body = await readBody(req);
 
+  // 解析请求体以提取 messages
+  let messages: unknown[] = [];
+  try {
+    const parsed = JSON.parse(body) as { messages?: unknown[] };
+    messages = parsed.messages ?? [];
+  } catch {
+    // 忽略解析错误
+  }
+
   // 从 Authorization header 提取 API key，或使用 OAuth 的 apiKey
   const authHeader = req.headers["authorization"] ?? "";
   const requestApiKey = authHeader.replace(/^Bearer\s+/i, "") || apiKey;
 
-  // 生成 iFlow 签名
-  const sessionId = generateSessionId();
+  // 基于第一条用户消息生成确定性的 session id
+  const sessionId = generateSessionIdFromMessages(messages);
   const timestampMs = Date.now();
   const targetPath = url.slice(HTTP_PATH_PREFIX.length) || "/chat/completions";
   const targetUrl = `${IFLOW_API_BASE}${targetPath}`;

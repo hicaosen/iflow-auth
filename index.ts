@@ -204,9 +204,10 @@ const iflowAuthPlugin = {
               // 存储 API key 供 HTTP handler 使用
               currentApiKey = result.apiKey;
 
-              // 使用 OpenClaw Gateway 的地址
+              // baseUrl 使用 Gateway 默认端口 18789
+              // 如果用户修改了 Gateway 端口，需设置 OPENCLAW_GATEWAY_PORT 环境变量后重新登录
               const gatewayPort = process.env["OPENCLAW_GATEWAY_PORT"] ?? "18789";
-              const baseUrl = `http://127.0.0.1:${gatewayPort}${HTTP_PATH_PREFIX}`;
+              const baseUrl = `http://127.0.0.1:${gatewayPort}/iflow/v1`;
 
               const profileId = `${PROVIDER_ID}:default`;
 
@@ -246,7 +247,11 @@ const iflowAuthPlugin = {
                   },
                 },
                 defaultModel: `${PROVIDER_ID}/glm-5`,
-                notes: [`API key: ${result.apiKey.substring(0, 10)}...`, `Proxy: ${baseUrl}`],
+                notes: [
+                  `API key: ${result.apiKey.substring(0, 10)}...`,
+                  `Proxy: ${baseUrl}`,
+                  "If you change the Gateway port, set OPENCLAW_GATEWAY_PORT and re-login.",
+                ],
               };
             } catch (err) {
               const errorMsg = err instanceof Error ? err.message : String(err);

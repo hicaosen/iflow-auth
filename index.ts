@@ -4,37 +4,33 @@ import type {
   ProviderAuthResult,
 } from "openclaw/plugin-sdk";
 import { emptyPluginConfigSchema } from "openclaw/plugin-sdk";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import OpenAI from "openai";
 import { loginIflowOAuth, refreshIflowCredentials } from "./oauth.js";
 
 const PROVIDER_ID = "iflow";
 const PROVIDER_LABEL = "iFlow";
 const IFLOW_API_BASE = "https://apis.iflow.cn/v1";
-
-// 插件 HTTP 路径前缀（简化）
+const IFLOW_USER_AGENT = "iFlow-Cli";
 const HTTP_PATH_PREFIX = "/iflow/v1";
 
 // HMAC-SHA256 签名 for iFlow API
 function generateSignature(sessionId: string, timestampMs: number, apiKey: string): string {
-  return createHmac("sha256", apiKey).update(`iFlow-Cli:${sessionId}:${timestampMs}`).digest("hex");
+  return createHmac("sha256", apiKey).update(`${IFLOW_USER_AGENT}:${sessionId}:${timestampMs}`).digest("hex");
 }
 
 // 基于第一条用户消息生成确定性的 session id
-// 格式: session-{uuid}，其中 uuid 由消息内容哈希生成
 function generateSessionIdFromMessages(messages: unknown[]): string {
-  // 查找第一条用户消息
   const firstUserMsg = messages.find((m): m is Record<string, unknown> => {
     if (!m || typeof m !== "object") return false;
     return "role" in m && m.role === "user";
   });
 
   if (!firstUserMsg) {
-    // 没有用户消息，使用随机 UUID
     return `session-${randomUUID()}`;
   }
 
-  // 提取消息内容
   let content = "";
   const msgContent = firstUserMsg["content"];
   if (typeof msgContent === "string") {
@@ -42,7 +38,7 @@ function generateSessionIdFromMessages(messages: unknown[]): string {
   } else if (Array.isArray(msgContent)) {
     const textPart = msgContent.find(
       (p): p is { type: string; text: string } =>
-        p && typeof p === "object" && "type" in p && p.type === "text" && "text" in p
+        p && typeof p === "object" && p.type === "text" && "text" in p
     );
     content = textPart?.text ?? "";
   }
@@ -51,14 +47,8 @@ function generateSessionIdFromMessages(messages: unknown[]): string {
     return `session-${randomUUID()}`;
   }
 
-  // SHA-256 哈希后格式化为 UUID 格式
-  const hash = createHmac("sha256", "iflow-session")
-    .update(content)
-    .digest("hex");
-
-  // 格式化为 UUID: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+  const hash = createHash("sha256").update(content).digest("hex");
   const uuid = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20, 32)}`;
-
   return `session-${uuid}`;
 }
 
@@ -71,139 +61,105 @@ async function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function isIFlowError(body: string): { isError: boolean; status?: number; message?: string } {
-  try {
-    const data = JSON.parse(body) as { status?: string; msg?: string; body?: unknown };
-    if (data.status && data.msg && data.body === null) {
-      return {
-        isError: true,
-        status: parseInt(data.status, 10) || 500,
-        message: data.msg,
-      };
-    }
-  } catch {
-    // Not JSON, not an error
-  }
-  return { isError: false };
+function extractApiKey(req: IncomingMessage): string | null {
+  const authHeader = req.headers["authorization"] ?? "";
+  return authHeader.replace(/^Bearer\s+/i, "") || null;
 }
 
-// 存储 API key（OAuth 成功后设置）
-let currentApiKey: string | null = null;
-
-// HTTP Route Handler: 只处理 /iflow/v1/* 路径
+// HTTP Route Handler: 使用 OpenAI SDK 转发请求
 async function httpRouteHandler(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const apiKey = currentApiKey;
+  const apiKey = extractApiKey(req);
   if (!apiKey) {
     res.statusCode = 401;
-    res.end(JSON.stringify({ error: { message: "iFlow not authenticated" } }));
+    res.end(JSON.stringify({ error: { message: "Missing API key" } }));
     return;
   }
 
-  const url = req.url ?? "";
   const body = await readBody(req);
 
-  // 解析请求体以提取 messages 和 stream 标志
-  let messages: unknown[] = [];
-  let isStream = false;
+  let parsedBody: Record<string, unknown> = {};
   try {
-    const parsed = JSON.parse(body) as { messages?: unknown[]; stream?: boolean };
-    messages = parsed.messages ?? [];
-    isStream = parsed.stream === true;
+    parsedBody = JSON.parse(body) as Record<string, unknown>;
   } catch {
-    // 忽略解析错误
+    res.statusCode = 400;
+    res.end(JSON.stringify({ error: { message: "Invalid JSON body" } }));
+    return;
   }
 
-  // 从 Authorization header 提取 API key，或使用 OAuth 的 apiKey
-  const authHeader = req.headers["authorization"] ?? "";
-  const requestApiKey = authHeader.replace(/^Bearer\s+/i, "") || apiKey;
-
-  // 基于第一条用户消息生成确定性的 session id
+  const messages = (parsedBody["messages"] as unknown[]) ?? [];
   const sessionId = generateSessionIdFromMessages(messages);
   const timestampMs = Date.now();
-  const targetPath = url.slice(HTTP_PATH_PREFIX.length) || "/chat/completions";
-  const targetUrl = `${IFLOW_API_BASE}${targetPath}`;
 
-  // iFlow 需要的签名头
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "User-Agent": "iFlow-Cli",
-    "session-id": sessionId,
-    "x-iflow-signature": generateSignature(sessionId, timestampMs, requestApiKey),
-    "x-iflow-timestamp": String(timestampMs),
-    Authorization: `Bearer ${requestApiKey}`,
-  };
+  // 创建 OpenAI 客户端，添加 iFlow 签名头
+  const client = new OpenAI({
+    apiKey,
+    baseURL: IFLOW_API_BASE,
+    dangerouslyAllowBrowser: true,
+    defaultHeaders: {
+      "User-Agent": IFLOW_USER_AGENT,
+      "session-id": sessionId,
+      "x-iflow-signature": generateSignature(sessionId, timestampMs, apiKey),
+      "x-iflow-timestamp": String(timestampMs),
+    },
+  });
+
+  const isStream = parsedBody["stream"] === true;
 
   try {
-    // 转发请求到 iFlow API
-    const response = await fetch(targetUrl, {
-      method: req.method ?? "POST",
-      headers,
-      body,
-    });
+    // 使用 OpenAI SDK 发起请求
+    const stream = await client.chat.completions.create({
+      model: parsedBody["model"] as string,
+      messages: parsedBody["messages"] as OpenAI.Chat.Completions.ChatCompletionMessageParam[],
+      stream: isStream,
+      ...(parsedBody["temperature"] !== undefined ? { temperature: parsedBody["temperature"] as number } : {}),
+      ...(parsedBody["max_tokens"] !== undefined ? { max_tokens: parsedBody["max_tokens"] as number } : {}),
+      ...(parsedBody["top_p"] !== undefined ? { top_p: parsedBody["top_p"] as number } : {}),
+      // 透传其他 iFlow 特有参数
+      ...Object.fromEntries(
+        Object.entries(parsedBody).filter(([k]) =>
+          !["model", "messages", "stream", "temperature", "max_tokens", "top_p"].includes(k)
+        )
+      ),
+    } as OpenAI.Chat.Completions.ChatCompletionCreateParams);
 
-    // 检查 iFlow 特有错误格式（非流式响应）
-    if (!isStream) {
-      const responseText = await response.text();
-      const err = isIFlowError(responseText);
-      if (err.isError) {
-        res.statusCode = err.status === 434 ? 401 : (err.status ?? 500);
-        res.end(JSON.stringify({ error: { message: err.message, type: "api_error" } }));
-        return;
+    if (isStream) {
+      // 流式响应
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Connection", "keep-alive");
+
+      for await (const chunk of stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>) {
+        const data = JSON.stringify(chunk);
+        res.write(`data: ${data}\n\n`);
       }
-
-      // 透明转发非流式响应
-      res.statusCode = response.status;
-      response.headers.forEach((v, k) => {
-        if (!["transfer-encoding", "content-encoding", "connection"].includes(k.toLowerCase())) {
-          res.setHeader(k, v);
-        }
-      });
-      res.end(responseText);
-      return;
-    }
-
-    // 流式响应 (SSE)
-    if (!response.body) {
-      res.statusCode = 500;
-      res.end(JSON.stringify({ error: { message: "No response body" } }));
-      return;
-    }
-
-    // 设置 SSE 响应头
-    res.statusCode = response.status;
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-
-    // 流式转发
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        const chunk = decoder.decode(value, { stream: true });
-        res.write(chunk);
-      }
+      res.write("data: [DONE]\n\n");
       res.end();
-    } catch (readError) {
-      // 客户端断开连接
-      if (readError instanceof Error && readError.name === "AbortError") {
-        return;
-      }
-      throw readError;
+    } else {
+      // 非流式响应
+      const completion = stream as OpenAI.Chat.Completions.ChatCompletion;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(completion));
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    res.statusCode = 500;
-    res.end(JSON.stringify({ error: { message, type: "proxy_error" } }));
+    if (error instanceof OpenAI.APIError) {
+      res.statusCode = error.status ?? 500;
+      res.end(JSON.stringify({
+        error: {
+          message: error.message,
+          type: error.name,
+          code: error.code,
+        }
+      }));
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: { message, type: "proxy_error" } }));
+    }
   }
-};
+}
 
 function buildModel(params: {
   id: string;
@@ -227,7 +183,6 @@ function buildModel(params: {
   };
 }
 
-// 模型定义对齐 pi-ai: packages/ai/src/models.generated.ts
 const MODELS = [
   buildModel({ id: "deepseek-v3.2", name: "DeepSeek-V3.2", reasoning: true, contextWindow: 128000, maxTokens: 64000 }),
   buildModel({ id: "glm-4.7", name: "GLM-4.7", reasoning: true, contextWindow: 200000, maxTokens: 32000 }),
@@ -246,7 +201,6 @@ const iflowAuthPlugin = {
   description: "OAuth flow for iFlow models",
   configSchema: emptyPluginConfigSchema(),
   register(api: OpenClawPluginApi) {
-    // 注册 HTTP route 到 OpenClaw Gateway（只处理 /plugins/iflow-auth/v1/* 路径）
     api.registerHttpRoute({
       path: HTTP_PATH_PREFIX,
       handler: httpRouteHandler,
@@ -285,20 +239,13 @@ const iflowAuthPlugin = {
                 await ctx.prompter.note(`Logged in as ${result.userName}`, "iFlow");
               }
 
-              // 存储 API key 供 HTTP handler 使用
-              currentApiKey = result.apiKey;
-
-              // baseUrl 使用 Gateway 默认端口 18789
-              // 如果用户修改了 Gateway 端口，需设置 OPENCLAW_GATEWAY_PORT 环境变量后重新登录
               const gatewayPort = process.env["OPENCLAW_GATEWAY_PORT"] ?? "18789";
               const baseUrl = `http://127.0.0.1:${gatewayPort}/iflow/v1`;
-
-              const profileId = `${PROVIDER_ID}:default`;
 
               return {
                 profiles: [
                   {
-                    profileId,
+                    profileId: `${PROVIDER_ID}:default`,
                     credential: {
                       type: "oauth",
                       provider: PROVIDER_ID,
@@ -334,7 +281,6 @@ const iflowAuthPlugin = {
                 notes: [
                   `API key: ${result.apiKey.substring(0, 10)}...`,
                   `Proxy: ${baseUrl}`,
-                  "If you change the Gateway port, set OPENCLAW_GATEWAY_PORT and re-login.",
                 ],
               };
             } catch (err) {
@@ -346,15 +292,9 @@ const iflowAuthPlugin = {
         },
       ],
       formatApiKey: (c): string => {
-        if (c.type === "oauth") {
-          return c.access;
-        }
-        if (c.type === "api_key" && c.key) {
-          return c.key;
-        }
-        if (c.type === "token") {
-          return c.token;
-        }
+        if (c.type === "oauth") return c.access;
+        if (c.type === "api_key" && c.key) return c.key;
+        if (c.type === "token") return c.token;
         throw new Error("Invalid credential type");
       },
       refreshOAuth: async (cred) => {
@@ -363,8 +303,6 @@ const iflowAuthPlugin = {
           refresh: cred.refresh,
           expires: cred.expires,
         });
-        // 更新存储的 API key
-        currentApiKey = result.apiKey;
         return {
           type: "oauth",
           provider: PROVIDER_ID,

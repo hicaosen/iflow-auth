@@ -218,6 +218,9 @@ function createHttpHandler(logger: PluginLogger) {
       return false;
     }
 
+    // 立即打印，确认 handler 被调用
+    logger.info?.(`iflow-auth: handler invoked for ${req.method} ${url}`);
+
     const method = req.method ?? "POST";
     const path = url.slice(HTTP_PATH_PREFIX.length) || "/";
     const apiKey = extractApiKey(req.headers);

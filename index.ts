@@ -229,6 +229,8 @@ function createHttpHandler(logger: PluginLogger) {
       return true;
     }
 
+    // Log API key prefix for debugging
+    logger.debug?.(`iflow-auth: API key prefix=${apiKey.slice(0, 10)}... length=${apiKey.length}`);
     logger.debug?.(`iflow-auth: ${method} ${path}`);
 
     const body = await readBody(req);
@@ -328,6 +330,21 @@ function createHttpHandler(logger: PluginLogger) {
             const chunk = decoder.decode(value, { stream: true });
             chunkCount++;
             logger.debug?.(`iflow-auth: raw chunk ${chunkCount}: ${chunk.slice(0, 200)}...`);
+
+            // 检查第一个 chunk 是否是 iFlow 错误格式
+            if (chunkCount === 1) {
+              const errorMatch = chunk.match(/^\s*\{"status":"(\d+)","msg":"([^"]+)"/);
+              if (errorMatch) {
+                const status = parseInt(errorMatch[1] ?? "500", 10);
+                const msg = errorMatch[2] ?? "Unknown error";
+                logger.error?.(`iflow-auth: iFlow error ${status}: ${msg}`);
+                res.statusCode = status === 434 ? 401 : status;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: { message: msg, status } }));
+                return true;
+              }
+            }
+
             res.write(chunk);
           }
           logger.debug?.(`iflow-auth: stream done, ${chunkCount} chunks`);
@@ -427,6 +444,8 @@ const iflowAuthPlugin = {
               const gatewayPort = process.env["OPENCLAW_GATEWAY_PORT"] ?? "18789";
               const baseUrl = `http://127.0.0.1:${gatewayPort}/iflow/v1`;
 
+              api.logger.info?.(`iflow-auth: storing API key prefix=${userInfo.apiKey.substring(0, 10)}... length=${userInfo.apiKey.length}`);
+
               return {
                 profiles: [
                   {
@@ -434,8 +453,9 @@ const iflowAuthPlugin = {
                     credential: {
                       type: "oauth",
                       provider: PROVIDER_ID,
-                      access: tokens.accessToken,
+                      access: userInfo.apiKey,  // iFlow API key for requests
                       refresh: tokens.refreshToken,
+                      accessToken: tokens.accessToken,  // Stored for token refresh
                       expires: Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000,
                     },
                   },
@@ -486,11 +506,13 @@ const iflowAuthPlugin = {
       refreshOAuth: async (cred) => {
         api.logger.info?.("iflow-auth: refreshing OAuth token");
         const tokens = await refreshIflowToken(cred.refresh);
+        const newUserInfo = await getUserInfo(tokens.accessToken);
         return {
           type: "oauth",
           provider: PROVIDER_ID,
-          access: tokens.accessToken,
+          access: newUserInfo.apiKey,
           refresh: tokens.refreshToken,
+          accessToken: tokens.accessToken,
           expires: Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000,
         };
       },

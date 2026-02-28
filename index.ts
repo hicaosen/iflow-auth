@@ -140,7 +140,7 @@ export function buildOpenAIConfig(params: {
     baseURL: IFLOW_API_BASE,
     dangerouslyAllowBrowser: true,
     defaultHeaders: {
-      "User-Agent": IFLOW_USER_AGENT,
+      "user-agent": IFLOW_USER_AGENT,
       "session-id": params.sessionId,
       "x-iflow-signature": generateSignature(
         params.sessionId,
@@ -283,7 +283,7 @@ function createHttpHandler(logger: PluginLogger) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "User-Agent": IFLOW_USER_AGENT,
+          "user-agent": IFLOW_USER_AGENT,
           "session-id": sessionId,
           "x-iflow-signature": generateSignature(sessionId, timestampMs, apiKey),
           "x-iflow-timestamp": String(timestampMs),

@@ -456,10 +456,11 @@ const iflowAuthPlugin = {
                     credential: {
                       type: "oauth",
                       provider: PROVIDER_ID,
-                      access: userInfo.apiKey,  // iFlow API key for requests
+                      access: userInfo.apiKey,  // iFlow API key (used for requests)
                       refresh: tokens.refreshToken,
-                      accessToken: tokens.accessToken,  // Stored for token refresh
                       expires: Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000,
+                      // Store accessToken for refresh flow
+                      accessToken: tokens.accessToken,
                     },
                   },
                 ],
@@ -508,15 +509,17 @@ const iflowAuthPlugin = {
       },
       refreshOAuth: async (cred) => {
         api.logger.info?.("iflow-auth: refreshing OAuth token");
+        // Use stored refresh token to get new access token
         const tokens = await refreshIflowToken(cred.refresh);
+        // Get new apiKey with new access token
         const newUserInfo = await getUserInfo(tokens.accessToken);
         return {
           type: "oauth",
           provider: PROVIDER_ID,
-          access: newUserInfo.apiKey,
+          access: newUserInfo.apiKey,  // New API key
           refresh: tokens.refreshToken,
-          accessToken: tokens.accessToken,
           expires: Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000,
+          accessToken: tokens.accessToken,
         };
       },
     });

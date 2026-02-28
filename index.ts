@@ -248,7 +248,6 @@ function createHttpHandler(logger: PluginLogger) {
 
     logger.debug?.(`iflow-auth: model=${model} sessionId=${sessionId}`);
 
-    const client = buildOpenAIConfig({ apiKey, sessionId, timestampMs });
     const isStream = parsed.data["stream"] === true;
 
     // 构建请求参数，透传额外参数
@@ -278,34 +277,71 @@ function createHttpHandler(logger: PluginLogger) {
     logger.debug?.(`iflow-auth: request model=${requestParams.model} stream=${isStream} messages=${requestParams.messages.length}${extraKeys.length ? ` extra=${extraKeys.join(",")}` : ""}`);
 
     try {
-      const stream = await client.chat.completions.create(requestParams);
+      // 先用原始 fetch 检查响应
+      const rawRequestBody = JSON.stringify(requestParams);
+      const rawResponse = await fetch(`${IFLOW_API_BASE}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": IFLOW_USER_AGENT,
+          "session-id": sessionId,
+          "x-iflow-signature": generateSignature(sessionId, timestampMs, apiKey),
+          "x-iflow-timestamp": String(timestampMs),
+          "Authorization": `Bearer ${apiKey}`,
+        },
+        body: rawRequestBody,
+      });
 
+      logger.debug?.(`iflow-auth: raw response status=${rawResponse.status} ok=${rawResponse.ok}`);
+
+      if (!rawResponse.ok) {
+        const errorBody = await rawResponse.text();
+        logger.error?.(`iflow-auth: API error ${rawResponse.status}: ${errorBody.slice(0, 500)}`);
+        res.statusCode = rawResponse.status;
+        res.end(JSON.stringify({ error: { message: errorBody, status: rawResponse.status } }));
+        return true;
+      }
+
+      // 流式响应直接转发
       if (isStream) {
         logger.debug?.(`iflow-auth: streaming response for ${sessionId}`);
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Connection", "keep-alive");
 
+        if (!rawResponse.body) {
+          logger.error?.(`iflow-auth: no response body`);
+          res.statusCode = 500;
+          res.end(JSON.stringify({ error: { message: "No response body" } }));
+          return true;
+        }
+
+        const reader = rawResponse.body.getReader();
+        const decoder = new TextDecoder();
         let chunkCount = 0;
+
         try {
-          for await (const chunk of stream as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            const chunk = decoder.decode(value, { stream: true });
             chunkCount++;
-            const data = JSON.stringify(chunk);
-            logger.debug?.(`iflow-auth: chunk ${chunkCount}: ${data.slice(0, 200)}...`);
-            res.write(`data: ${data}\n\n`);
+            logger.debug?.(`iflow-auth: raw chunk ${chunkCount}: ${chunk.slice(0, 200)}...`);
+            res.write(chunk);
           }
           logger.debug?.(`iflow-auth: stream done, ${chunkCount} chunks`);
-          res.write("data: [DONE]\n\n");
           res.end();
         } catch (streamErr) {
           logger.error?.(`iflow-auth: stream error after ${chunkCount} chunks: ${String(streamErr)}`);
           throw streamErr;
         }
       } else {
-        const completion = stream as OpenAI.Chat.Completions.ChatCompletion;
-        logger.debug?.(`iflow-auth: completed ${sessionId}, id=${completion.id}`);
+        // 非流式响应
+        const responseText = await rawResponse.text();
+        logger.debug?.(`iflow-auth: completed ${sessionId}, response length=${responseText.length}`);
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify(completion));
+        res.end(responseText);
       }
     } catch (error) {
       if (error instanceof OpenAI.APIError) {

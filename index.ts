@@ -105,11 +105,13 @@ async function httpRouteHandler(
   const url = req.url ?? "";
   const body = await readBody(req);
 
-  // 解析请求体以提取 messages
+  // 解析请求体以提取 messages 和 stream 标志
   let messages: unknown[] = [];
+  let isStream = false;
   try {
-    const parsed = JSON.parse(body) as { messages?: unknown[] };
+    const parsed = JSON.parse(body) as { messages?: unknown[]; stream?: boolean };
     messages = parsed.messages ?? [];
+    isStream = parsed.stream === true;
   } catch {
     // 忽略解析错误
   }
@@ -142,25 +144,60 @@ async function httpRouteHandler(
       body,
     });
 
-    const responseText = await response.text();
+    // 检查 iFlow 特有错误格式（非流式响应）
+    if (!isStream) {
+      const responseText = await response.text();
+      const err = isIFlowError(responseText);
+      if (err.isError) {
+        res.statusCode = err.status === 434 ? 401 : (err.status ?? 500);
+        res.end(JSON.stringify({ error: { message: err.message, type: "api_error" } }));
+        return;
+      }
 
-    // 检查 iFlow 特有错误格式
-    const err = isIFlowError(responseText);
-    if (err.isError) {
-      res.statusCode = err.status === 434 ? 401 : (err.status ?? 500);
-      res.end(JSON.stringify({ error: { message: err.message, type: "api_error" } }));
+      // 透明转发非流式响应
+      res.statusCode = response.status;
+      response.headers.forEach((v, k) => {
+        if (!["transfer-encoding", "content-encoding", "connection"].includes(k.toLowerCase())) {
+          res.setHeader(k, v);
+        }
+      });
+      res.end(responseText);
       return;
     }
 
-    // 透明转发响应
-    res.statusCode = response.status;
-    response.headers.forEach((v, k) => {
-      if (!["transfer-encoding", "content-encoding", "connection"].includes(k.toLowerCase())) {
-        res.setHeader(k, v);
-      }
-    });
+    // 流式响应 (SSE)
+    if (!response.body) {
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: { message: "No response body" } }));
+      return;
+    }
 
-    res.end(responseText);
+    // 设置 SSE 响应头
+    res.statusCode = response.status;
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+
+    // 流式转发
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        const chunk = decoder.decode(value, { stream: true });
+        res.write(chunk);
+      }
+      res.end();
+    } catch (readError) {
+      // 客户端断开连接
+      if (readError instanceof Error && readError.name === "AbortError") {
+        return;
+      }
+      throw readError;
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     res.statusCode = 500;

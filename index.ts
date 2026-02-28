@@ -265,20 +265,6 @@ function createHttpHandler(logger: PluginLogger) {
       ),
     );
 
-    // 转换 thinking 参数为 iFlow 格式
-    // OpenClaw 可能传递 thinking: true/false 或 thinking: "low"/"medium"/"high"
-    // iFlow 需要 thinking: { type: "enabled" | "disabled" }
-    const thinkingParam = extraParams["thinking"];
-    if (thinkingParam !== undefined) {
-      if (typeof thinkingParam === "boolean") {
-        extraParams["thinking"] = { type: thinkingParam ? "enabled" : "disabled" };
-      } else if (typeof thinkingParam === "string") {
-        // "low", "medium", "high" 等都视为启用 thinking
-        extraParams["thinking"] = { type: "enabled" };
-      }
-      // 如果已经是 { type: "enabled" | "disabled" } 格式，保持不变
-    }
-
     const requestParams: OpenAI.Chat.Completions.ChatCompletionCreateParams = {
       model: parsed.data["model"] as string,
       messages: parsed.data["messages"] as OpenAI.Chat.Completions.ChatCompletionMessageParam[],
@@ -298,7 +284,7 @@ function createHttpHandler(logger: PluginLogger) {
     const extraKeys = Object.keys(extraParams);
     logger.debug?.(`iflow-auth: request model=${requestParams.model} stream=${isStream} messages=${requestParams.messages.length}${extraKeys.length ? ` extra=${extraKeys.join(",")}` : ""}`);
 
-    // Log thinking param specifically
+    // Log thinking param to verify pi-ai conversion
     if ("thinking" in extraParams) {
       logger.debug?.(`iflow-auth: thinking param: ${JSON.stringify(extraParams["thinking"])}`);
     }

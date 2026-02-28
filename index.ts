@@ -201,6 +201,11 @@ function buildModel(params: {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: params.contextWindow ?? 128000,
     maxTokens: params.maxTokens ?? 8192,
+    // iFlow API 兼容性配置
+    compat: {
+      supportsReasoningEffort: true,
+      thinkingFormat: "openai" as const,
+    },
   };
 }
 

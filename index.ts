@@ -206,17 +206,25 @@ async function readBody(req: IncomingMessage): Promise<string> {
 }
 
 /**
- * HTTP Route Handler（使用 OpenAI SDK 转发请求）
+ * HTTP Handler：处理 /iflow/v1/* 路径前缀
+ * 返回 boolean 表示是否处理了请求
  */
-async function httpRouteHandler(
+async function httpHandler(
   req: IncomingMessage,
   res: ServerResponse,
-): Promise<void> {
+): Promise<boolean> {
+  const url = req.url ?? "";
+
+  // 检查路径前缀
+  if (!url.startsWith(HTTP_PATH_PREFIX)) {
+    return false;
+  }
+
   const apiKey = extractApiKey(req.headers);
   if (!apiKey) {
     res.statusCode = 401;
     res.end(JSON.stringify({ error: { message: "Missing API key" } }));
-    return;
+    return true;
   }
 
   const body = await readBody(req);
@@ -225,7 +233,7 @@ async function httpRouteHandler(
   if (!parsed.success) {
     res.statusCode = 400;
     res.end(JSON.stringify({ error: { message: parsed.error } }));
-    return;
+    return true;
   }
 
   const messages = (parsed.data["messages"] as unknown[]) ?? [];
@@ -290,6 +298,8 @@ async function httpRouteHandler(
       res.end(JSON.stringify({ error: { message, type: "proxy_error" } }));
     }
   }
+
+  return true;
 }
 
 // ============================================================================
@@ -302,10 +312,8 @@ const iflowAuthPlugin = {
   description: "OAuth flow for iFlow models",
   configSchema: emptyPluginConfigSchema(),
   register(api: OpenClawPluginApi) {
-    api.registerHttpRoute({
-      path: HTTP_PATH_PREFIX,
-      handler: httpRouteHandler,
-    });
+    // 注册 HTTP handler（处理 /iflow/v1/* 路径前缀）
+    api.registerHttpHandler(httpHandler);
 
     api.registerProvider({
       id: PROVIDER_ID,

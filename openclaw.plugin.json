@@ -1,6 +1,8 @@
 {
-  "id": "iflow-portal-auth",
-  "providers": ["iflow-portal"],
+  "id": "iflow-auth",
+  "name": "iFlow Auth",
+  "description": "OAuth flow for iFlow models",
+  "providers": ["iflow"],
   "configSchema": {
     "type": "object",
     "additionalProperties": false,

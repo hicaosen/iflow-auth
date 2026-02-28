@@ -1,19 +1,37 @@
 {
-  "name": "openclaw-iflow-portal-auth",
-  "version": "1.0.0",
-  "description": "OpenClaw iFlow Portal OAuth provider plugin with signature proxy",
+  "name": "@openclaw/iflow-auth",
+  "version": "2026.2.28",
+  "private": true,
+  "description": "OpenClaw iFlow OAuth provider plugin",
   "type": "module",
-  "main": "index.ts",
-  "keywords": [
-    "openclaw",
-    "iflow",
-    "oauth",
-    "ai",
-    "llm"
-  ],
-  "author": "",
-  "license": "MIT",
+  "main": "./index.ts",
+  "types": "./index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "npm run typecheck && npm run lint && npm run format:check"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.20.0",
+    "@types/node": "^22.13.0",
+    "eslint": "^9.20.0",
+    "eslint-config-prettier": "^10.0.0",
+    "prettier": "^3.5.0",
+    "typescript": "~5.7.0",
+    "typescript-eslint": "^8.24.0"
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.2.0"
+  },
   "openclaw": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "engines": {
+    "node": ">=20.0.0"
   }
 }

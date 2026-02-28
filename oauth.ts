@@ -1,32 +1,31 @@
-/**
- * iFlow OAuth flow
- *
- * iFlow uses OAuth 2.0 authorization code flow with client credentials.
- * After OAuth, we exchange access_token for an apiKey (sk-xxx format)
- * which is used for actual API calls.
- *
- * Flow:
- * 1. User opens authorization URL in browser
- * 2. User logs in with phone number
- * 3. User gets authorization code
- * 4. Exchange code for access_token + refresh_token
- * 5. Use access_token to get apiKey
- * 6. Store apiKey for API calls
- */
-
-import * as crypto from "crypto";
+import { randomBytes } from "node:crypto";
 
 // iFlow OAuth configuration
-const CLIENT_ID = "10009311001";
-const CLIENT_SECRET = "4Z3YjXycVsQvyGF1etiNlIBB4RsqSDtW";
-const REDIRECT_URI = "https://iflow.cn/oauth/code-display";
+const IFLOW_OAUTH_CLIENT_ID = "10009311001";
+const IFLOW_OAUTH_CLIENT_SECRET = "4Z3YjXycVsQvyGF1etiNlIBB4RsqSDtW";
+const IFLOW_OAUTH_REDIRECT_URI = "https://iflow.cn/oauth/code-display";
 
 // iFlow OAuth endpoints
 const IFLOW_AUTHORIZE_URL = "https://iflow.cn/oauth";
 const IFLOW_TOKEN_URL = "https://iflow.cn/oauth/token";
 const IFLOW_USER_INFO_URL = "https://iflow.cn/api/oauth/getUserInfo";
 
-export type IflowRegion = "cn";
+function getBasicAuthHeader(): string {
+  const credentials = Buffer.from(`${IFLOW_OAUTH_CLIENT_ID}:${IFLOW_OAUTH_CLIENT_SECRET}`).toString(
+    "base64",
+  );
+  return `Basic ${credentials}`;
+}
+
+function generateState(): string {
+  return randomBytes(32).toString("hex");
+}
+
+function toFormUrlEncoded(data: Record<string, string>): string {
+  return Object.entries(data)
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    .join("&");
+}
 
 export interface IflowOAuthToken {
   access: string;
@@ -35,63 +34,53 @@ export interface IflowOAuthToken {
   apiKey: string;
   userId?: string;
   userName?: string;
-  avatar?: string;
-  email?: string;
-  phone?: string;
 }
 
-/**
- * Generate Basic Auth header value
- */
-function getBasicAuthHeader(): string {
-  const credentials = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64");
-  return `Basic ${credentials}`;
+export interface IflowOAuthAuthorization {
+  state: string;
+  authorizationUrl: string;
 }
 
-/**
- * Generate random state parameter (32 bytes = 64 hex chars)
- */
-function generateState(): string {
-  return crypto.randomBytes(32).toString("hex");
-}
-
-/**
- * Build the authorization URL for iFlow OAuth
- */
 export function buildAuthorizationUrl(state: string): string {
   const params = new URLSearchParams({
     loginMethod: "phone",
     type: "phone",
-    redirect: REDIRECT_URI,
+    redirect: IFLOW_OAUTH_REDIRECT_URI,
     state: state,
-    client_id: CLIENT_ID,
+    client_id: IFLOW_OAUTH_CLIENT_ID,
   });
-
   return `${IFLOW_AUTHORIZE_URL}?${params.toString()}`;
 }
 
-/**
- * Exchange authorization code for tokens
- */
+export async function requestOAuthCode(): Promise<IflowOAuthAuthorization> {
+  const state = generateState();
+  const authorizationUrl = buildAuthorizationUrl(state);
+  return { state, authorizationUrl };
+}
+
 export async function exchangeCodeForTokens(
   code: string,
   signal?: AbortSignal,
 ): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }> {
-  const response = await fetch(IFLOW_TOKEN_URL, {
+  const init: RequestInit = {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Authorization: getBasicAuthHeader(),
     },
-    body: new URLSearchParams({
+    body: toFormUrlEncoded({
       grant_type: "authorization_code",
       code: code,
-      redirect_uri: REDIRECT_URI,
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
-    }).toString(),
-    signal,
-  });
+      redirect_uri: IFLOW_OAUTH_REDIRECT_URI,
+      client_id: IFLOW_OAUTH_CLIENT_ID,
+      client_secret: IFLOW_OAUTH_CLIENT_SECRET,
+    }),
+  };
+  if (signal) {
+    init.signal = signal;
+  }
+
+  const response = await fetch(IFLOW_TOKEN_URL, init);
 
   if (!response.ok) {
     const error = await response.text();
@@ -113,9 +102,6 @@ export async function exchangeCodeForTokens(
   };
 }
 
-/**
- * Get user info and apiKey using access_token
- */
 export async function getUserInfo(
   accessToken: string,
   signal?: AbortSignal,
@@ -123,14 +109,15 @@ export async function getUserInfo(
   apiKey: string;
   userId: string;
   userName: string;
-  avatar?: string;
-  email?: string;
-  phone?: string;
 }> {
-  const response = await fetch(`${IFLOW_USER_INFO_URL}?accessToken=${accessToken}`, {
+  const init: RequestInit = {
     method: "GET",
-    signal,
-  });
+  };
+  if (signal) {
+    init.signal = signal;
+  }
+
+  const response = await fetch(`${IFLOW_USER_INFO_URL}?accessToken=${accessToken}`, init);
 
   if (!response.ok) {
     const error = await response.text();
@@ -143,41 +130,39 @@ export async function getUserInfo(
       apiKey: string;
       userId: string;
       userName: string;
-      avatar?: string;
-      email?: string;
-      phone?: string;
     };
     message?: string;
   };
 
   if (!result.success || !result.data) {
-    throw new Error(`Get user info failed: ${result.message || "Unknown error"}`);
+    throw new Error(`Get user info failed: ${result.message ?? "Unknown error"}`);
   }
 
   return result.data;
 }
 
-/**
- * Refresh access token using refresh_token
- */
 export async function refreshIflowToken(
   refreshToken: string,
   signal?: AbortSignal,
 ): Promise<{ accessToken: string; refreshToken: string; expiresIn: number }> {
-  const response = await fetch(IFLOW_TOKEN_URL, {
+  const init: RequestInit = {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Authorization: getBasicAuthHeader(),
     },
-    body: new URLSearchParams({
+    body: toFormUrlEncoded({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
-      client_id: CLIENT_ID,
-      client_secret: CLIENT_SECRET,
-    }).toString(),
-    signal,
-  });
+      client_id: IFLOW_OAUTH_CLIENT_ID,
+      client_secret: IFLOW_OAUTH_CLIENT_SECRET,
+    }),
+  };
+  if (signal) {
+    init.signal = signal;
+  }
+
+  const response = await fetch(IFLOW_TOKEN_URL, init);
 
   if (!response.ok) {
     const error = await response.text();
@@ -199,31 +184,23 @@ export async function refreshIflowToken(
   };
 }
 
-/**
- * Login with iFlow OAuth
- */
-export async function loginIflowPortalOAuth(params: {
+export async function loginIflowOAuth(params: {
   openUrl: (url: string) => Promise<void>;
   note: (message: string, title?: string) => Promise<void>;
   progress: { update: (message: string) => void; stop: (message?: string) => void };
   promptCode: () => Promise<string>;
-  region?: IflowRegion;
 }): Promise<IflowOAuthToken> {
-  // Generate state for CSRF protection
-  const state = generateState();
-
-  // Build authorization URL
-  const authUrl = buildAuthorizationUrl(state);
+  const oauth = await requestOAuthCode();
 
   const noteLines = [
-    `Open ${authUrl} to approve access.`,
+    `Open ${oauth.authorizationUrl} to approve access.`,
     "Please login with your phone number.",
     "After authorization, you will receive a code.",
   ];
   await params.note(noteLines.join("\n"), "iFlow OAuth");
 
   try {
-    await params.openUrl(authUrl);
+    await params.openUrl(oauth.authorizationUrl);
   } catch {
     // Fall back to manual copy/paste if browser open fails.
   }
@@ -255,17 +232,11 @@ export async function loginIflowPortalOAuth(params: {
     apiKey: userInfo.apiKey,
     userId: userInfo.userId,
     userName: userInfo.userName,
-    avatar: userInfo.avatar,
-    email: userInfo.email,
-    phone: userInfo.phone,
   };
 }
 
-/**
- * Refresh iFlow credentials
- */
 export async function refreshIflowCredentials(
-  credentials: IflowOAuthToken,
+  credentials: { access: string; refresh: string; expires: number },
   signal?: AbortSignal,
 ): Promise<IflowOAuthToken> {
   const tokens = await refreshIflowToken(credentials.refresh, signal);
@@ -276,7 +247,6 @@ export async function refreshIflowCredentials(
   const expiresAt = Date.now() + tokens.expiresIn * 1000 - 5 * 60 * 1000;
 
   return {
-    ...credentials,
     access: tokens.accessToken,
     refresh: tokens.refreshToken,
     expires: expiresAt,
